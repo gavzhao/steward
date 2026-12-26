@@ -11,6 +11,22 @@ from ..ascrip_kernels.layout import (
 from .aclnn import _AclBindings
 
 
+# Low three bits of exempt_views remain per-view culling exemptions.
+GL8 = 1 << 8
+SMALL_GROUPS = 1 << 9
+# 3 chunks × 64 faces × 2 near-plane triangles × 5 viewport triangles <= 2048.
+SAFE_CHUNKS = 3
+
+
+class ProjectionOverflow(RuntimeError):
+    """No partial frame may be returned when a projection group fills up."""
+
+
+def projection_groups(chunk_capacity, small):
+    chunks = SAFE_CHUNKS if small else PROJECT_GROUP_CHUNKS
+    return (chunk_capacity + chunks - 1) // chunks
+
+
 class FrameStatus(NamedTuple):
     """Fields from the first six words of the device summary."""
 
@@ -31,9 +47,54 @@ class FrameStatus(NamedTuple):
 class DeviceBatchFrame(_AclBindings):
     """Submit each stage once and read all view statuses after sampling."""
 
+    @staticmethod
+    def estimate_bytes(scene, views, width, height, capacities, *, skip_color, camera_offsets, small_groups=False):
+        """Estimate persistent raster tensors and one set of compact output copies."""
+        slots, entries, packets = capacities
+        pixels = width * height
+        pixel_pitch = (pixels + 7) // 8 * 8
+        tiles_x, tiles_y = (width + 7) // 8, (height + 7) // 8
+        row_pitch = (tiles_y + 7) // 8 * 8
+        count_pitch = (tiles_x + TILE_COLUMNS - 1) // TILE_COLUMNS * TILE_COLUMNS
+        tile_ranges = (tiles_x * tiles_y + 3) // 4 * 8
+        vertex_pitch = (scene["V"].numel() + 7) // 8 * 8
+        chunks = len(scene["cent"])
+        cull_groups = (chunks + CULL_GROUP - 1) // CULL_GROUP
+        chunk_capacity = (chunks + 7) // 8 * 8
+        project_groups = projection_groups(chunk_capacity, small_groups)
+        per_view = 12 * (pixel_pitch + pixels) + 4 * vertex_pitch
+        per_view += 4 * (
+            cull_groups * (CULL_GROUP + 8) + chunk_capacity
+            + project_groups * (17 * PROJECT_GROUP_CAPACITY + 16)
+            + 17 * slots + slots // ENTRY_BLOCK * 16 + 6 * entries
+            + entries // ENTRY_BLOCK * (row_pitch + ROW_INDEX_CAPACITY)
+            + tiles_y * count_pitch + tile_ranges + 14 * packets * 8
+            + 5 * 8  # Geometry extents and frame summary.
+        )
+        if skip_color:
+            per_view += 2 * 32 + 8 * 4
+        else:
+            downsample = scene.get("rgb_downsample", 1)
+            rgb_pixels = pixels // downsample**2
+            rgb_elements = 3 * rgb_pixels
+            blocks = (rgb_pixels + SHADE_BLOCK - 1) // SHADE_BLOCK
+            per_view += (rgb_elements + 31) // 32 * 32 + rgb_elements + 2 * blocks * 8 * 4
+            if downsample == 1 and "triangle_entities" in scene:
+                per_view += 12 * pixel_pitch
+            elif downsample == 1 and "sapien_version" not in scene:
+                per_view += blocks * SHADE_BLOCK * (4 * (SHADE_FIELDS + SHADE_RAYS) + 8 * SHADE_META)
+        return views * per_view + (4 * vertex_pitch if camera_offsets else 0)
+
     def __init__(self, scene, poses, world_from_camera, cameras, rays, light, *,
                  width, height, slot_capacity, entry_capacity, packet_capacity, cann_path, vendor, workspace=None,
-                 cull_exempt_views=None, camera_offsets=None, far_planes=None, entity_rgb=None):
+                 cull_exempt_views=None, camera_offsets=None, far_planes=None, entity_rgb=None,
+                 skip_color=False, gl8=False, small_groups=False):
+        self.gl8 = gl8
+        self.small_groups = small_groups
+        if small_groups and not gl8:
+            raise ValueError("Small projection groups require GL8")
+        if gl8 and max(width, height) > 16384:
+            raise ValueError("GL8 viewport sides must be at most 16384")
         self.views = len(cameras)
         self.width, self.height = width, height
         self.pixels = width * height
@@ -68,21 +129,55 @@ class DeviceBatchFrame(_AclBindings):
 
         # The entire batch is submitted in order on self.stream.
         super().__init__(device, cann_path, vendor, workspace=workspace)
+        # Keep private device input buffers so the batch can be reused across frames via update_inputs().
+        self._in_poses = poses.clone()
+        self._in_wfc = world_from_camera.clone()
+        self._in_cameras = cameras.clone()
+        self._in_rays = rays.clone()
+        self._in_camera_offsets = camera_offsets.clone() if camera_offsets is not None else None
+        self._in_far_planes = far_planes.clone() if far_planes is not None else None
+        self._in_entity_rgb = entity_rgb.clone() if entity_rgb is not None else None
+
         self.depth = self._allocate(torch.int64, self.pixel_pitch)
         self.triangle = self._allocate(torch.int32, self.pixel_pitch)
-        self.rgb = self._allocate(torch.uint8, self.rgb_pitch)
+        self.rgb = (
+            torch.zeros((self.views, 32), dtype=torch.uint8, device=self.device)
+            if skip_color else self._allocate(torch.uint8, self.rgb_pitch)
+        )
         self.summary = self._allocate(torch.int32, 1, 8)
+        self.skip_color = bool(skip_color)
         try:
             raster, shade_vertices, extents = self._geometry(
-                scene, poses, world_from_camera.view(self.views, 1, 16), cameras.view(self.views, 1, 8),
-                slot_capacity, entry_capacity, packet_capacity, cull_exempt_views, camera_offsets,
+                scene, self._in_poses, self._in_wfc.view(self.views, 1, 16), self._in_cameras.view(self.views, 1, 8),
+                slot_capacity, entry_capacity, packet_capacity, cull_exempt_views, self._in_camera_offsets,
             )
-            self._ops = raster + self._color(
-                scene, shade_vertices, world_from_camera, cameras, rays, light, extents, far_planes, entity_rgb,
-            )
+            if self.skip_color:
+                zero_status = torch.zeros((self.views, 1, 8), dtype=torch.int32, device=self.device)
+                status = self._bind("RobocasaBatchCollectFrameStatus", (*extents, zero_status, zero_status),
+                                    (1, self.views), (self.summary,))
+                self._ops = raster + (status,)
+            else:
+                self._ops = raster + self._color(
+                    scene, shade_vertices, self._in_wfc, self._in_cameras, self._in_rays, light, extents,
+                    self._in_far_planes, self._in_entity_rgb,
+                )
         except BaseException:
             self.close()
             raise
+
+    def update_inputs(self, poses, world_from_camera, cameras, rays, *,
+                      camera_offsets=None, far_planes=None, entity_rgb=None):
+        """Update dynamic per-frame inputs in-place while preserving bound ACL descriptors."""
+        self._in_poses.copy_(poses)
+        self._in_wfc.copy_(world_from_camera)
+        self._in_cameras.copy_(cameras)
+        self._in_rays.copy_(rays)
+        if self._in_camera_offsets is not None and camera_offsets is not None:
+            self._in_camera_offsets.copy_(camera_offsets)
+        if self._in_far_planes is not None and far_planes is not None:
+            self._in_far_planes.copy_(far_planes)
+        if self._in_entity_rgb is not None and entity_rgb is not None:
+            self._in_entity_rgb.copy_(entity_rgb)
 
     def _allocate(self, dtype, *shape):
         return torch.empty((self.views, *shape), dtype=dtype, device=self.device)
@@ -102,11 +197,13 @@ class DeviceBatchFrame(_AclBindings):
         chunks = self._allocate(torch.int32, chunk_capacity)
         chunk_extent = self._allocate(torch.int32, 1, 8)
 
-        project_groups = (chunk_capacity + PROJECT_GROUP_CHUNKS - 1) // PROJECT_GROUP_CHUNKS
+        project_groups = projection_groups(chunk_capacity, self.small_groups)
         scratch_capacity = project_groups * PROJECT_GROUP_CAPACITY
         scratch_f = self._allocate(torch.float32, 11, scratch_capacity)
         scratch_i = self._allocate(torch.int32, 6, scratch_capacity)
         project_counts = self._allocate(torch.int32, project_groups, 8)
+        if self.gl8:
+            self._projection_status = project_counts[:, :, 1]
         project_ranges = self._allocate(torch.int32, project_groups, 8)
         slot_extent = self._allocate(torch.int32, 1, 8)
         slot_geometry = self._allocate(torch.float32, 11, slot_capacity)
@@ -135,8 +232,11 @@ class DeviceBatchFrame(_AclBindings):
         )
         # RoboTwin vendors add the per-view exemption attribute to the shared projection ABI.
         if hasattr(self._library, "aclnnRoboTwinBatchTransformVerticesGetWorkspaceSize"):
-            projection_attrs += (cull_exempt_views,)
-        elif cull_exempt_views != (1 << views) - 1:
+            if cull_exempt_views < 0 or cull_exempt_views >= 1 << BATCH_MAX_VIEWS:
+                raise ValueError("Invalid camera exemption mask")
+            projection_attrs += (cull_exempt_views | (GL8 if self.gl8 else 0)
+                                 | (SMALL_GROUPS if self.small_groups else 0),)
+        elif self.gl8 or cull_exempt_views != (1 << views) - 1:
             raise ValueError("Per-camera culling exemptions require a vendor with RoboTwin support")
         ops = (
             transform,
@@ -288,4 +388,15 @@ class DeviceBatchFrame(_AclBindings):
             raise RuntimeError("The batch binding is closed")
         for op in self._ops:
             op.launch()
-        return tuple(FrameStatus(*row[0][:6]) for row in self.summary.cpu().tolist())
+        if self.gl8:
+            # Reduce the spare group status word before the existing CPU synchronization.
+            self.summary[:, 0, 6].copy_(self._projection_status.float().amin(dim=1))
+        rows = self.summary.cpu().tolist()
+        if self.gl8:
+            for row in rows:
+                status = row[0][6]
+                if status == -1:
+                    raise ProjectionOverflow("GL8 projection exceeded 2048 slots in a group")
+                if status != 1:
+                    raise RuntimeError("GL8 projection unconfirmed. Rebuild the AscendC vendor with GL8 support.")
+        return tuple(FrameStatus(*row[0][:6]) for row in rows)

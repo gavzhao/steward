@@ -83,6 +83,40 @@ def _pair_error(pose_a: dict, pose_b: dict, gated: bool, offset: list, yaw_deg: 
             "yawErrDeg": round(math.degrees(yaw_err), 2)}
 
 
+def _match_groups(goal: dict, check) -> dict:
+    """Match interchangeable screws to holes with the same reference entity. Maximize the number of
+    passing constraints without assigning any screw twice."""
+    groups: dict = {}
+    for k, c in enumerate(goal["constraints"]):
+        if c.get("matchGroup") is not None:
+            groups.setdefault((c["matchGroup"], c["a"]), []).append(k)
+    out: dict = {}
+    for ks in groups.values():
+        members = [goal["constraints"][k]["b"] for k in ks]
+        cand = {}
+        for k in ks:
+            own = goal["constraints"][k]["b"]
+            fits = [(b != own, check(k, b)[0], b) for b in members if check(k, b)[2]]
+            cand[k] = [b for _, _, b in sorted(fits)]
+        taken: dict = {}
+
+        def place(k: int, seen: set) -> bool:
+            for b in cand[k]:
+                if b in seen:
+                    continue
+                seen.add(b)
+                if b not in taken or place(taken[b], seen):
+                    taken[b] = k
+                    return True
+            return False
+
+        for k in ks:
+            place(k, set())
+        by_place = {k: b for b, k in taken.items()}
+        for k in ks:
+            out[k] = by_place.get(k)
+    return out
+
 def evaluate(goal: dict, pose_of, asset_of=None) -> dict:
     """Progress towards ``goal``.
 
@@ -101,6 +135,7 @@ def evaluate(goal: dict, pose_of, asset_of=None) -> dict:
     poses = {eid: pose_of(eid) for eid in entities}
     goal_upright = bool(goal.get("upright"))
     parent = {eid: eid for eid in entities}
+    constraints = goal["constraints"]
 
     def find(x: str) -> str:
         while parent[x] != x:
@@ -108,14 +143,52 @@ def evaluate(goal: dict, pose_of, asset_of=None) -> dict:
             x = parent[x]
         return x
 
-    constraints = goal["constraints"]
-    groups: dict[tuple, list[int]] = {}
-    for i, c in enumerate(constraints):
-        key = (c["a"], (asset_of(c["b"]) if asset_of is not None else None))
-        groups.setdefault(key, []).append(i)
+    def check(k: int, b_id: str) -> tuple:
+        c = constraints[k]
+        e = _pair_error(poses[c["b"]] if False else poses[c["a"]], poses[b_id],
+                        _gated(c, poses[c["a"]], poses[b_id], goal_upright),
+                        c["offset"], c.get("yawDeg", 0.0), pos_tol, yaw_tol,
+                        check_yaw=not (c.get("ignoreYaw", False) or c.get("yawFree", False)),
+                        offset_z=c.get("offsetZ"))
+        return e["positionErrM"], e["yawErrDeg"], e["satisfied"]
 
+    # matchGroup (upstream): interchangeable parts named in a group are matched to their places
+    # by assignment — see _match_groups.
+    matched = _match_groups(goal, check)
     errors: list[dict | None] = [None] * len(constraints)
     satisfied = 0
+    matching: dict[str, str | None] = {}
+
+    def accept(i: int, b_id: str, e: dict, free: bool) -> None:
+        nonlocal satisfied
+        row = {"a": constraints[i]["a"], "b": b_id, **e}
+        if constraints[i].get("yawFree"):
+            row["yawFree"] = True
+        if free:
+            name = str(constraints[i].get("name", i))
+            row.update({"matchFree": True, "place": name, "own": constraints[i]["b"], "matched": b_id})
+            matching[name] = b_id
+        errors[i] = row
+        if e["satisfied"]:
+            satisfied += 1
+            parent[find(constraints[i]["a"])] = find(b_id)
+
+    rest: list[int] = []
+    for i, c in enumerate(constraints):
+        if i in matched:
+            b_id = matched[i] or c["b"]
+            pos_err, yaw_err, ok = check(i, b_id)
+            e = {"satisfied": bool(ok and matched[i] is not None), "positionErrM": pos_err, "yawErrDeg": yaw_err}
+            accept(i, b_id, e, True)
+        else:
+            rest.append(i)
+
+    # Same-asset interchangeable constraints under one parent: assignment by permutation.
+    groups: dict[tuple, list[int]] = {}
+    for i in rest:
+        c = constraints[i]
+        key = (c["a"], (asset_of(c["b"]) if asset_of is not None else None))
+        groups.setdefault(key, []).append(i)
     for key, idxs in groups.items():
         interchangeable = key[1] is not None and len(idxs) >= 2 and len(idxs) <= _ASSIGNMENT_LIMIT
         if not interchangeable:
@@ -124,11 +197,9 @@ def evaluate(goal: dict, pose_of, asset_of=None) -> dict:
                 e = _pair_error(poses[c["a"]], poses[c["b"]],
                                 _gated(c, poses[c["a"]], poses[c["b"]], goal_upright),
                                 c["offset"], c.get("yawDeg", 0.0), pos_tol, yaw_tol,
-                                check_yaw=not c.get("ignoreYaw", False), offset_z=c.get("offsetZ"))
-                errors[i] = {"a": c["a"], "b": c["b"], **e}
-                if e["satisfied"]:
-                    satisfied += 1
-                    parent[find(c["a"])] = find(c["b"])
+                                check_yaw=not (c.get("ignoreYaw", False) or c.get("yawFree", False)),
+                                offset_z=c.get("offsetZ"))
+                accept(i, c["b"], e, False)
             continue
         best: list[dict] | None = None
         best_score = None
@@ -140,26 +211,30 @@ def evaluate(goal: dict, pose_of, asset_of=None) -> dict:
                 es.append(_pair_error(poses[c["a"]], poses[b],
                                       _gated(c, poses[c["a"]], poses[b], goal_upright),
                                       c["offset"], c.get("yawDeg", 0.0), pos_tol, yaw_tol,
-                                      check_yaw=not c.get("ignoreYaw", False), offset_z=c.get("offsetZ")))
+                                      check_yaw=not (c.get("ignoreYaw", False) or c.get("yawFree", False)),
+                                      offset_z=c.get("offsetZ")))
             score = (sum(e["satisfied"] for e in es), -sum(e["positionErrM"] for e in es))
             if best_score is None or score > best_score:
                 best_score = score
                 best = es
         for j, i in enumerate(idxs):
             c = constraints[i]
-            errors[i] = {"a": c["a"], "b": c["b"], **best[j]}
-            if best[j]["satisfied"]:
-                satisfied += 1
-                parent[find(c["a"])] = find(c["b"])
+            accept(i, c["b"], best[j], False)
 
     groups_count: dict[str, int] = {}
     for eid in entities:
         root = find(eid)
         groups_count[root] = groups_count.get(root, 0) + 1
     largest = max(groups_count.values()) if groups_count else 0
-    return {"kind": "relative-poses", "satisfied": satisfied, "total": len(goal["constraints"]),
-            "largestGroup": largest, "entities": len(entities),
-            # complete: every stated constraint is satisfied. (largestGroup == entities would
-            # never hold for a goal made of independent assemblies, like an airplane and a car.)
-            "complete": satisfied == len(constraints),
-            "errors": errors}
+    report = {"kind": "relative-poses", "satisfied": satisfied, "total": len(constraints),
+              "largestGroup": largest, "entities": len(entities),
+              # complete: every stated constraint is satisfied. (largestGroup == entities would
+              # never hold for a goal made of independent assemblies, like an airplane and a car.)
+              "complete": satisfied == len(constraints),
+              "errors": errors}
+    if goal.get("judgeVersion"):
+        report["judgeVersion"] = goal["judgeVersion"]
+    if matched:
+        report["matching"] = matching
+        report["judgeRules"] = list(goal.get("judgeRules") or [])
+    return report
