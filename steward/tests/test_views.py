@@ -14,7 +14,6 @@ from steward.ego.server import ego_api
 from steward.net import call, fetch
 from steward.viewloop import FrameClock, ViewLoop, ViewSettings
 from steward.world.server import StewardHost
-from tests.wca_auth import wca_url
 
 CAMERA = {"lookat": [0.0, 0.0, 0.5], "distance": 8.0, "azimuth": 90.0, "elevation": -50.0}
 
@@ -104,14 +103,15 @@ def test_the_host_renders_the_world_off_the_main_thread_and_relays_the_robot_ren
     runtime.view.start()  # only the view: perception would need the host's main thread for sensor frames
     try:
         host.attach_ego_api("w:robot-1", api.url, view_only=True)
-        state = call("POST", wca_url(host, "/console/view"), {"camera": CAMERA, "fps": 5, "width": 160, "height": 120})
+        wca = host.wca.url
+        state = call("POST", f"{wca}/console/view", {"camera": CAMERA, "fps": 5, "width": 160, "height": 120})
         assert state["world"]["settings"]["fps"] == 5 and state["ego"]["w:robot-1"]["settings"]["fps"] == 5
         got: dict[str, list[tuple[int, bytes]]] = {"world": [], "ego": []}
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline and min(len(v) for v in got.values()) < 4:
             for view in got:
                 after = f"&after={got[view][-1][0]}" if got[view] else ""
-                status, image, headers = fetch(wca_url(host, f"/console/frame?view={view}{after}"))
+                status, image, headers = fetch(f"{wca}/console/frame?view={view}{after}")
                 if status == 200:
                     got[view].append((int(headers["X-Frame-Index"]), image[:2]))
                     assert json.loads(headers["X-Frame-Camera"])["azimuth"] == 90.0
@@ -167,7 +167,7 @@ def test_an_unconfigured_robot_view_is_waited_for_not_reported(kitchen_root, tmp
     runtime.view.start()
     try:
         host.attach_ego_api("w:robot-1", api.url, view_only=True)
-        status, _, _ = fetch(wca_url(host, "/console/frame?view=ego"))
+        status, _, _ = fetch(f"{host.wca.url}/console/frame?view=ego")
         assert status == 204, "no camera yet anywhere: nothing to show, nothing wrong"
     finally:
         runtime.view.stop()

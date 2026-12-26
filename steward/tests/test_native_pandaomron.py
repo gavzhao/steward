@@ -10,7 +10,6 @@ from steward.ego.pandaomron import PandaOmronEgoRuntime
 from steward.net import HttpError, call
 from steward.world.pandaomron_observation import policy_state
 from steward.world.server import StewardHost
-from tests.wca_auth import wca_url
 
 
 def test_installed_kitchens_use_native_pandaomron(tmp_path):
@@ -106,7 +105,7 @@ def test_native_s0_preserves_generic_ego_observation(tmp_path):
         deadline = time.monotonic() + 5
         while rid not in host.observer.latest_ego and time.monotonic() < deadline:
             time.sleep(0.05)
-        state = call("GET", wca_url(host, "/console/state"))
+        state = call("GET", f"{host.wca.url}/console/state")
         assert state["robots"][rid]["ego"], (runtime.last_error, host.observer.latest.get(rid))
         assert state["robots"][rid]["ego"]["objects"]
         assert call("GET", f"{api.url}/ego/query")["objects"]
@@ -117,11 +116,11 @@ def test_native_s0_preserves_generic_ego_observation(tmp_path):
         assert objects
         assert all(entity["category"]["unc"]["kind"] == "categorical" for entity in objects)
         assert all(len(entity["pose"]["unc"]["cov"]) == 36 for entity in objects)
-        call("POST", wca_url(host, "/console/view"),
+        call("POST", f"{host.wca.url}/console/view",
              {"camera": state["view"], "width": 320, "height": 240, "fps": 10})
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            frame = call("GET", wca_url(host, "/console/frame?view=ego&robot=w%3Arobot-1"))
+            frame = call("GET", f"{host.wca.url}/console/frame?view=ego&robot=w%3Arobot-1")
             if frame.startswith(bytes.fromhex("ffd8")):
                 break
             time.sleep(0.05)

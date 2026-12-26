@@ -9,7 +9,6 @@ import pytest
 from steward.net import HttpError, call
 from steward.phases import PHASES
 from steward.world.server import StewardHost
-from tests.wca_auth import wca_url
 
 
 def _pump_while(host: StewardHost, work) -> dict:
@@ -31,18 +30,19 @@ def _pump_while(host: StewardHost, work) -> dict:
 def test_episode_load_and_reset_over_wca_run_on_main_thread(kitchen_root, tmp_path):
     host = StewardHost(kitchen_root, scenario="phase0-kitchen", run_dir=tmp_path).start()
     try:
-        png = _pump_while(host, lambda: call("GET", wca_url(host, "/wca/render?camera=overview&width=160&height=120")))
+        wca = host.wca.url
+        png = _pump_while(host, lambda: call("GET", f"{wca}/wca/render?camera=overview&width=160&height=120"))
         assert png["value"].startswith(b"\x89PNG")
-        jpeg = _pump_while(host, lambda: call("GET", wca_url(host, "/wca/render?camera=overview&width=160&height=120&format=jpeg")))
+        jpeg = _pump_while(host, lambda: call("GET", f"{wca}/wca/render?camera=overview&width=160&height=120&format=jpeg"))
         assert jpeg["value"].startswith(b"\xff\xd8")
-        bad = _pump_while(host, lambda: call("GET", wca_url(host, "/wca/render?camera=overview&format=gif")))
+        bad = _pump_while(host, lambda: call("GET", f"{wca}/wca/render?camera=overview&format=gif"))
         assert bad["error"].status == 400
-        loaded = _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"),
+        loaded = _pump_while(host, lambda: call("POST", f"{wca}/wca/episode",
                                                 {"action": "load", "scenario": "phase0-kitchen"}))
         assert loaded["value"]["scenario"] == "phase0-kitchen"
-        reset = _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"), {"action": "reset"}))
+        reset = _pump_while(host, lambda: call("POST", f"{wca}/wca/episode", {"action": "reset"}))
         assert reset["value"] == {"reset": True}
-        assert call("GET", wca_url(host, "/wca/status"))["t"] < 5.0
+        assert call("GET", f"{wca}/wca/status")["t"] < 5.0
     finally:
         host.stop()
 
@@ -52,7 +52,7 @@ def test_phase_switch_updates_the_robot_sensor_interface(kitchen_root, tmp_path,
     host = StewardHost(kitchen_root, scenario="phase0-kitchen", run_dir=tmp_path,
                        misnames={"cup": "picture"}).start()
     try:
-        result = call("POST", wca_url(host, "/wca/phase"), {"level": level})
+        result = call("POST", f"{host.wca.url}/wca/phase", {"level": level})
         assert result["level"] == level
         assert {phase["level"] for phase in result["levels"]} == set(PHASES)
         robot = host.robot_servers["w:robot-1"].url
@@ -70,18 +70,19 @@ def test_phase_switch_updates_the_robot_sensor_interface(kitchen_root, tmp_path,
 def test_rejected_misnamed_phase_preserves_the_sensors_and_the_next_episode(kitchen_root, tmp_path):
     host = StewardHost(kitchen_root, scenario="phase0-chores", phase="phase1", run_dir=tmp_path).start()
     try:
+        wca = host.wca.url
         robot = host.robot_servers["w:robot-1"].url
         with pytest.raises(HttpError, match="no misnames configured") as rejected:
-            call("POST", wca_url(host, "/wca/phase"), {"level": "phase0-misnamed"})
+            call("POST", f"{wca}/wca/phase", {"level": "phase0-misnamed"})
         assert rejected.value.status == 400
-        assert call("GET", wca_url(host, "/wca/phase"))["level"] == "phase1"
+        assert call("GET", f"{wca}/wca/phase")["level"] == "phase1"
         sensors = call("GET", f"{robot}/sensors")
         assert sensors["imaging"] == "rgbd" and sensors["masks"]
 
-        loaded = _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"),
+        loaded = _pump_while(host, lambda: call("POST", f"{wca}/wca/episode",
                                                 {"action": "load", "scenario": "phase0-shuttle"}))
         assert loaded["value"]["scenario"] == "phase0-shuttle"
-        assert call("GET", wca_url(host, "/wca/phase"))["level"] == "phase1"
+        assert call("GET", f"{wca}/wca/phase")["level"] == "phase1"
         sensors = call("GET", f"{robot}/sensors")
         assert sensors["imaging"] == "rgbd" and sensors["masks"]
     finally:
@@ -141,7 +142,7 @@ def test_switch_controller_creates_independent_phase1_session_over_http(kitchen_
     host.on_episode_loaded = lambda: None
 
     def select(controller):
-        return _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"),
+        return _pump_while(host, lambda: call("POST", host.wca.url + "/wca/episode",
                            {"action": "load", "scenario": "phase0-kitchen", "controller": controller}))
 
     try:
@@ -152,11 +153,11 @@ def test_switch_controller_creates_independent_phase1_session_over_http(kitchen_
         assert host.sim.perception.mode == "rgbd"
         assert "doro-bot" in robot.brief
         with pytest.raises(HttpError) as mismatch:
-            call("POST", wca_url(host, "/console/chat"), {"agent": "robot", "controller": "robot-1", "message": "go"})
+            call("POST", host.wca.url + "/console/chat", {"agent": "robot", "controller": "robot-1", "message": "go"})
         assert mismatch.value.status == 409
-        assert call("POST", wca_url(host, "/wca/phase"), {"level": "phase1"})["level"] == "phase1"
+        assert call("POST", host.wca.url + "/wca/phase", {"level": "phase1"})["level"] == "phase1"
         with pytest.raises(HttpError) as conflict:
-            call("POST", wca_url(host, "/wca/phase"), {"level": "phase0"})
+            call("POST", host.wca.url + "/wca/phase", {"level": "phase0"})
         assert conflict.value.status == 409
         assert select("unknown")["error"].status == 400
         assert host.phase == "phase1"

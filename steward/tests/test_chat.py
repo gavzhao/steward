@@ -19,7 +19,6 @@ from steward.ego.runtime import EgoRuntime, RobotLink
 from steward.net import HttpError, JsonServer, call
 from steward.world.chat import ChatConfig, HarnessChat, capabilities_digest, robot_brief
 from steward.world.server import StewardHost
-from tests.wca_auth import wca_url
 
 EVENTS = [
     {"type": "session", "sessionId": "session-1"},
@@ -504,7 +503,7 @@ def test_the_host_gives_the_scenario_task_to_the_robot_whenever_an_episode_loads
 
     def over_wca(host: StewardHost, body: dict) -> dict:
         with ThreadPoolExecutor(max_workers=1) as executor:
-            response = executor.submit(call, "POST", wca_url(host, "/wca/episode"), body)
+            response = executor.submit(call, "POST", f"{host.wca.url}/wca/episode", body)
             while not response.done():
                 host.pump(0.05)
             out = response.result()
