@@ -31,6 +31,7 @@ from steward.net import call
 from steward.scene.schema import SceneState
 from steward.world.goals import evaluate
 from steward.world.server import StewardHost
+from tests.wca_auth import wca_url
 from steward.world.sim import WorldSim
 
 
@@ -422,7 +423,7 @@ def test_the_robot_takes_off_the_lid_and_pours_the_pieces_out_onto_the_table(kit
             episode = sim.episode
             sim.paused = True
             host.attach_ego_api("w:robot-1", api.url, view_only=True)
-            url = f"{host.wca.url}/console?view=localization"
+            url = wca_url(host, "/console?view=localization")
             (demo / "console.json").write_text(json.dumps({"url": url}) + "\n", encoding="utf-8")
             print(url, flush=True)
             while sim.paused and not (demo / "stop").exists() and host.sim is sim and sim.episode == episode:

@@ -7,6 +7,7 @@ from steward.net import HttpError, call
 from steward.world.server import StewardHost
 from steward.world.sim import EditError, WorldSim
 from tests.test_host import _pump_while
+from tests.wca_auth import wca_url
 
 
 def _supported_by(sim: WorldSim, entity: str) -> str | None:
@@ -76,7 +77,7 @@ def test_spawn_and_remove_keep_the_running_state(kitchen_root, kitchen_scene):
 
 def test_wca_edit_endpoint_accepts_ids_without_prefix(kitchen_root):
     host = StewardHost(kitchen_root, scenario="phase0-kitchen").start()
-    url = f"{host.wca.url}/wca/edit"
+    url = wca_url(host, "/wca/edit")
     try:
         moved = _pump_while(host, lambda: call("POST", url, {"action": "move", "entity": "cup-1", "on": "table-1"}))
         assert moved["value"]["entity"] == "w:cup-1"

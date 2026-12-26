@@ -13,6 +13,7 @@ from steward.ego.perception import decode_rgbd
 from steward.embodiments import EMBODIMENTS, describe, embodiment_of, scenario_embodiments
 from steward.net import call
 from steward.world.server import StewardHost
+from tests.wca_auth import wca_url
 
 
 def _pump_while(host: StewardHost, work) -> dict:
@@ -66,23 +67,22 @@ def test_loading_a_scenario_of_another_body_builds_it_and_switches_the_console(k
     loaded: list[dict] = []
     host.on_episode_loaded = lambda: loaded.append(dict(host.embodiments))
     try:
-        wca = host.wca.url
-        listing = call("GET", f"{wca}/scenarios")
+        listing = call("GET", wca_url(host, "/scenarios"))
         assert "cobot-kitchen" not in listing["scenarios"]
         assert not next(c for c in listing["catalog"] if c["name"] == "cobot-kitchen")["built"]
-        state = call("GET", f"{wca}/console/state")
+        state = call("GET", wca_url(host, "/console/state"))
         assert state["embodiments"]["w:robot-1"]["label"] == EMBODIMENTS["steward-bot"]["label"]
         assert state["robots"]["w:robot-1"]["embodiment"]["id"] == "steward-bot"
 
-        result = _pump_while(host, lambda: call("POST", f"{wca}/wca/episode",
+        result = _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"),
                                                 {"action": "load", "scenario": "cobot-kitchen"}, timeout=180))
         assert set(result["robots"]) == {"w:cobot-1"}
         assert "cobot-kitchen" in AuthoringService(root).list_scenarios(), "built on first load"
         assert loaded == [{"w:cobot-1": describe("cobot-magic")}], "the runtime keeper hears about the new body"
-        state = call("GET", f"{wca}/console/state")
+        state = call("GET", wca_url(host, "/console/state"))
         assert list(state["robots"]) == ["w:cobot-1"]
         assert state["embodiments"]["w:cobot-1"]["id"] == "cobot-magic"
-        assert next(c for c in call("GET", f"{wca}/scenarios")["catalog"] if c["name"] == "cobot-kitchen")["built"]
+        assert next(c for c in call("GET", wca_url(host, "/scenarios"))["catalog"] if c["name"] == "cobot-kitchen")["built"]
 
         # The twin's port serves what its runtime needs: encoders without a perception sample,
         # and the overhead camera by name.
@@ -155,7 +155,7 @@ def test_the_runtime_keeper_runs_one_process_of_the_right_kind_per_robot(kitchen
     order: list[str] = []
 
     def switch(name: str) -> None:
-        _pump_while(host, lambda: call("POST", f"{host.wca.url}/wca/episode",
+        _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"),
                                        {"action": "load", "scenario": name}, timeout=180))
 
     try:
@@ -192,13 +192,13 @@ def test_the_runtime_keeper_runs_one_process_of_the_right_kind_per_robot(kitchen
 
         # The console's reset action replaces the runtime: stopped before the world starts over, then started anew.
         host.before_episode_reset = lambda: (keeper.retire(host), order.append("retire"))
-        _pump_while(host, lambda: call("POST", f"{host.wca.url}/wca/episode", {"action": "reset"}, timeout=180))
+        _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"), {"action": "reset"}, timeout=180))
         assert order[-2:] == ["retire", "start"]
         assert stopped[-1] is started[2] and len(started) == 4 and started[3].embodiment == "steward-bot"
         assert host.ego_apis == {"w:robot-1": started[3].url}
 
         keeper.args.doro_continuous_cameras = False
-        _pump_while(host, lambda: call("POST", f"{host.wca.url}/wca/episode",
+        _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"),
                                        {"action": "load", "scenario": "phase0-kitchen", "controller": "doro-bot"}))
         prior = started[-1]
         assert prior.action_cameras
@@ -229,9 +229,9 @@ def test_any_body_takes_any_scenario_and_the_host_keeps_the_choice(kitchen_root,
         assert math.dist(robot["pose"]["value"]["p"][:2], start[:2]) < 1e-3, "at the scenario's start pose"
         frame = _pump_while(host, lambda: decode_rgbd(call("GET", f"{host.robot_servers['w:robot-1'].url}/sensors/rgbd?camera=wide_camera")))
         assert frame["camera"] == "wide_camera"
-        catalog = call("GET", f"{host.wca.url}/scenarios")
+        catalog = call("GET", wca_url(host, "/scenarios"))
         assert {b["id"] for b in catalog["bodies"]} == set(EMBODIMENTS) and catalog["body"] == "cobot-magic"
-        _pump_while(host, lambda: call("POST", f"{host.wca.url}/wca/episode",
+        _pump_while(host, lambda: call("POST", wca_url(host, "/wca/episode"),
                                        {"action": "load", "scenario": "phase0-shuttle", "body": "steward-bot"}, timeout=180))
         assert host.embodiments == {"w:robot-1": describe("steward-bot")} and host.body == "steward-bot"
     finally:

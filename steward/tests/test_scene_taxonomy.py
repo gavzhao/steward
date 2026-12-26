@@ -8,18 +8,19 @@ import pytest
 
 from steward.net import HttpError, call
 from steward.world import server
+from tests.wca_auth import wca_url
 
 
 def test_console_serves_the_packaged_taxonomy_independently_of_the_benchmark_installation(tmp_path, monkeypatch):
     host = server.StewardHost(tmp_path).start()
     try:
-        url = host.wca.url + "/console/benchmark/taxonomy"
+        url = wca_url(host, "/console/benchmark/taxonomy")
         assert call("GET", url) == json.loads(files("steward").joinpath("world", "scene_taxonomy.json").read_bytes())
         monkeypatch.setattr(server, "CONSOLE_HTML", tmp_path / "console.html")
         with pytest.raises(HttpError) as error:
             call("GET", url)
         assert error.value.status == 503
-        assert call("GET", host.wca.url + "/console/benchmark/status")["status"] == "idle"
+        assert call("GET", wca_url(host, "/console/benchmark/status"))["status"] == "idle"
     finally:
         host.stop()
 

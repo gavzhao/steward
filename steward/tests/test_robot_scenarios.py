@@ -14,6 +14,7 @@ from steward.net import HttpError, call
 from steward.scene.schema import pose
 from steward.world.episode_goal import KIND
 from steward.world.server import StewardHost
+from tests.wca_auth import wca_url
 from steward.world.sim import WorldSim
 
 
@@ -615,11 +616,10 @@ def test_a_mug_grasp_from_the_wrong_heading_cannot_be_corrected_by_turning_after
 def test_world_endpoint_scores_an_edit_as_failed_and_the_robot_port_has_no_score(tmp_path):
     host = StewardHost(tmp_path, scenario="test-size-select").start()
     try:
-        wca = host.wca.url
-        score = call("GET", f"{wca}/wca/goal")["goal"]
+        score = call("GET", wca_url(host, "/wca/goal"))["goal"]
         assert not score["complete"] and not score["failed"]
         host.sim.edit_move("w:small", {"on": "w:table", "offset": [0.35, -0.23]})
-        score = call("GET", f"{wca}/wca/goal")["goal"]
+        score = call("GET", wca_url(host, "/wca/goal"))["goal"]
         assert score["failed"] and not score["complete"]
         assert any(check["id"] == "unedited-world" and check["status"] == "violated" for check in score["checks"])
         with pytest.raises(HttpError) as error:

@@ -16,6 +16,7 @@ from steward.ego.estimator import EgoEstimator
 from steward.net import call
 from steward.world.chat import ChatConfig, HarnessChat
 from steward.world.server import StewardHost
+from tests.wca_auth import wca_url
 
 pytestmark = pytest.mark.steward_extension
 
@@ -83,7 +84,7 @@ def test_cobot_host_chat_agents_are_wired_like_up(tmp_path):
             host.attach_ego_api(rid, api.url)
             api.cobot_view.set_plan(_cobot_mission_plan("drive-screws", host.scenario["task"], round_n=1))
             host.chat.post_note("robot", "脚本任务 drive-screws 第 1 轮开始")
-            chat = call("GET", f"{host.wca.url}/console/chat")
+            chat = call("GET", wca_url(host, "/console/chat"))
             assert "world" in chat["agents"] and "robot" in chat["agents"]
             assert chat["agents"]["robot"]["plan"]["plan"]["source"] == "mission"
             assert any(m["role"] == "system" and "drive-screws" in m["text"] for m in chat["messages"])
