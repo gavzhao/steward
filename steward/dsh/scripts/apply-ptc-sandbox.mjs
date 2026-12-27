@@ -15,7 +15,7 @@
 //     and process.getBuiltinModule(network) while a model program runs (Node's permission model
 //     does not cover sockets).
 
-import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -110,6 +110,20 @@ function applyFile(path, hunks) {
   return { changed, content: lines.join('\n').replace(/\n/g, eol) };
 }
 
+function replaceFile(path, content) {
+  // Never write through the installed path: pnpm hardlinks node_modules files to its
+  // content-addressable store, so truncating that inode would mutate the shared store object
+  // for every project. A fresh inode installed by rename keeps the store pristine.
+  const temp = `${path}.ptc-sandbox-${process.pid}.tmp`;
+  writeFileSync(temp, content, 'utf8');
+  try {
+    renameSync(temp, path);
+  } catch {
+    unlinkSync(path);
+    renameSync(temp, path);
+  }
+}
+
 const patches = parsePatch(readFileSync(patchFile, 'utf8'));
 const libraries = installedLibraries();
 if (!libraries.length) {
@@ -127,7 +141,7 @@ for (const lib of libraries) {
     if (checkOnly) {
       console.error(`apply-ptc-sandbox: not patched: ${target}`);
     } else {
-      writeFileSync(target, content, 'utf8');
+      replaceFile(target, content);
       console.log(`patched ${target}`);
     }
   }
