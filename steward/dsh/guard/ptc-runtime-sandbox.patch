@@ -1,8 +1,6 @@
-diff --git a/index.js.pre-sandbox.bak b/index.js
-index 94a84a95f1..005a962045 100644
---- a/index.js.pre-sandbox.bak
+--- a/index.js
 +++ b/index.js
-@@ -655,6 +655,27 @@ function resolveLaunch(config) {
+@@ -655,6 +655,27 @@
  * @param persistent - Select the in-memory REPL bootstrap instead of the one-shot evaluator.
  * @returns Arguments following the resolved Node executable.
  */
@@ -30,7 +28,7 @@ index 94a84a95f1..005a962045 100644
  function bootstrapArgs(fs, config, maxMessageBytes, persistent = false) {
  	switch (config.kind) {
  		case "embedded":
-@@ -1141,6 +1162,7 @@ var Kernel = class {
+@@ -1141,6 +1162,7 @@
  		const argv = [
  			executable,
  			`--max-old-space-size=${this.config.maxOldGenerationSizeMb}`,
@@ -38,7 +36,7 @@ index 94a84a95f1..005a962045 100644
  			...bootstrapArgs(this.ctx.fs, this.config.launch, this.config.maxMessageBytes, true)
  		];
  		const policy = this.policy;
-@@ -1604,7 +1626,7 @@ var NodePtcRuntime = class extends PtcRuntime {
+@@ -1604,7 +1626,7 @@
  			const heapFlag = `--max-old-space-size=${this.config.maxOldGenerationSizeMb}`;
  			const argv = [
  				executable,
@@ -47,11 +45,9 @@ index 94a84a95f1..005a962045 100644
  				...bootstrapArgs(this.ctx.fs, this.config.launch, this.config.maxMessageBytes)
  			];
  			confined = policy.mode === "danger-full-access" ? void 0 : await this.ctx.sandbox.confine(argv, {
-diff --git a/persistent-process.js.pre-sandbox.bak b/persistent-process.js
-index 5b009a8373..1517ecd54a 100644
---- a/persistent-process.js.pre-sandbox.bak
+--- a/persistent-process.js
 +++ b/persistent-process.js
-@@ -1111,6 +1111,7 @@ async function runPersistentMain(stream, maxMessageBytes, processState) {
+@@ -1111,6 +1111,7 @@
  			maxOutputBytes: data.maxOutputBytes,
  			active: true,
  			finish(result) {
@@ -59,7 +55,7 @@ index 5b009a8373..1517ecd54a 100644
  				if (!evaluation.active) return;
  				evaluation.active = false;
  				for (const call of pending.values()) call.reject(/* @__PURE__ */ new Error("PTC evaluation ended before the binding completed"));
-@@ -1152,10 +1153,13 @@ async function runPersistentMain(stream, maxMessageBytes, processState) {
+@@ -1152,10 +1153,13 @@
  					});
  				}
  				const program = data.code.trimStart().startsWith("{") ? `;${data.code}` : data.code;
@@ -73,3 +69,35 @@ index 5b009a8373..1517ecd54a 100644
  				evaluation.finish(prepareException(error, logs.remainingOutputBytes(), data.maxOutputBytes));
  			}
  		});
+--- a/process.js
++++ b/process.js
+@@ -1118,15 +1118,20 @@
+ 	try {
+ 		await channel.send({ type: "ready" });
+ 		const data = await boot.promise;
+-		await runProgram({
+-			postMessage: send,
+-			on: (_event, listener) => {
+-				listeners.push(listener);
+-			}
+-		}, data, {
+-			stdout: processState.stdout,
+-			stderr: processState.stderr
+-		});
++		globalThis.__ptcGuard?.arm?.();
++		try {
++			await runProgram({
++				postMessage: send,
++				on: (_event, listener) => {
++					listeners.push(listener);
++				}
++			}, data, {
++				stdout: processState.stdout,
++				stderr: processState.stderr
++			});
++		} finally {
++			globalThis.__ptcGuard?.disarm?.();
++		}
+ 		while (pending.size > 0) await Promise.all(pending);
+ 		await channel.drain();
+ 		await hostClosed.promise;
