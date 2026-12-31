@@ -8,8 +8,8 @@ Use this optional robot port from a Steward checkout. It registers `bench:robodo
 |---|---|---|
 | `cpu` (default) | All 42 simulation tasks and 12 `_random` variants | MuJoCo physics and CPU ray casting with X5 meshes and saved layouts. The controller, contact hulls, lighting and surfaces approximate the scene. Distinct colors replace textures. |
 | `cpu-usd` | All 54 CPU configurations | MuJoCo dynamics with OpenUSD meshes, texture sampling and CPU RGB-D rendering. |
-| `physx`, `isaac-cpu` | `stack_blocks` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
-| `isaac-npu` | `stack_blocks` | AscendC X5 dynamics and three T2 RGB-D views on a single Ascend card. See the setup and measurements in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
+| `physx`, `isaac-cpu` | `stack_blocks`, `stack_blocks_by_language` | Standalone PhysX CPU dynamics and the X5 studio lighting pass, directly or via a patched SimulationApp. |
+| `isaac-npu` | All 42 tasks and 12 random variants | Four dedicated X5 scenes and 50 hybrid configurations. T2 renders RGB-D on Ascend in both paths. See build steps, coverage and limits in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md). |
 | `isaac` (experimental) | Tasks installed in the upstream RoboDojo checkout with dual X5 evaluation layouts | The native task's action and reward methods. Requires a separate working Isaac Sim environment and RTX hardware. Native execution still needs hardware validation. |
 
 ## CPU quick start
@@ -25,7 +25,11 @@ python -m steward.cli --root ./dojo-runs up --scenario bench:robodojo --bench-ro
 
 Use the [pinned public assets](https://huggingface.co/datasets/RoboDojo-Benchmark/RoboDojo/tree/7289160159f99f9a65d3dc56921b053e14676326/Assets). CPU needs `Robots/x5/meshes/*.STL` and the selected `Eval_Layout/RoboDojo/arx_x5/<seed>/<task>_<layout>.json` under `Assets`. Except for `stack_blocks` and `stack_blocks_by_language`, also mount the matching `Object/RoboDojo/<kind>/<category>/<index>/metadata.json` files, including clutter. The manifest records absolute paths and the interpreter used to register it. Supply `--python` to select another interpreter. Register in a fresh directory after moving the checkout or changing the interpreter.
 
-`smoke` checks the three RGB-D streams, idle step count, instruction and measured left shoulder motion. `serve` prints the robot URL. `ego` and `agent` use Universal Lite by default for this body. They retain its existing Python sandbox, segmentation and three callback requirements. Configure the perception worker image and segmentation service for live use. RoboDojo requires a configured segmenter for SAM calls on Windows too. Agent mode also requires a configured robot harness.
+For the [tabletop grasp tasks](dojo_contact.py), installing `usd-core` and mounting `Robots/x5/ARX.usd` and the matching `object.usdz` files enables authored arm inertias and mesh-based contacts. The lightweight CPU installation uses STL inertia estimates and primitive object colliders. For the recorded sorting order, mount `Traj/RoboDojo/imitate_sorting_sequence/<seed>/<layout>.pkl`. Without it CPU demonstrates left-to-right order, and `isaac-npu` rejects the missing input.
+
+Both CPU and hybrid X5 grasp scenes interpolate from the last gripper command, limit finger travel from the measured opening and keep layout fixtures fixed. Both [latest Ascend sorting replays](isaac-npu-sorting-materials.csv) completed the tasks on the two calibration episodes. The [USD loader](usd_scene.py) reads both `st` and `uv` texture coordinates for CPU and NPU rendering. This preserves the original face and clothing on the long-eared figure.
+
+`smoke` checks the three RGB-D streams, idle step count, instruction and measured left shoulder motion. `serve` prints the robot URL. `ego` and `agent` use Universal by default for this body. Motion requires a successful SAM-enabled Python observation and a plugin with all three callbacks. Configure the perception worker image and segmentation service for live use. RoboDojo requires a configured segmenter for SAM calls on Windows too. Agent mode also requires a configured robot harness.
 
 See the V0 CPU report and reproduction steps ([English](REPORT.md) | [中文](REPORT.zh.md)) and [ten episode records](results.csv).
 
@@ -71,7 +75,7 @@ The `cpu-usd` rasterizer samples USD base colors, material subsets and a dome ma
 
 ### PhysX stacking pilot
 
-Both PhysX backends read the X5 surface materials, camera housings and stand. Keep the full `material_0122` directory with its MDL, base color, normal and ORM textures. Filtered HDR reflections, contact shadows and edge smoothing approximate the studio lighting. Depth uses the visible geometry before RGB filtering. The 54-configuration gallery uses `cpu-usd`.
+Both PhysX backends read the X5 surface materials, camera housings and stand. Keep the full `material_0122` directory with its MDL, base color, normal and ORM textures. Layouts with the Fineline ground also require the complete `material_0564` directory. Filtered HDR reflections, contact shadows and edge smoothing approximate the studio lighting. Depth uses the visible geometry before RGB filtering. The 54-configuration gallery uses `cpu-usd`.
 
 Use CMake and the standalone PhysX SDK for `--bench-set backend=physx`. For `--bench-set backend=isaac-cpu`, apply the included [Isaac Sim 5.1 source](https://github.com/isaac-sim/IsaacSim/tree/v5.1.0) patch in an isolated checkout. The patched application runs the CPU scene via a custom SimulationApp lifecycle. Native Kit, RTX and Isaac Lab remain outside this path. Follow the upstream license for each component.
 
@@ -102,6 +106,8 @@ Each run has a fresh directory under `batches/benchmarks`. `smoke.json` reports 
 Run `python benchmarks/robot_ports/robodojo/dojo_tasks.py` to list the 54 case-sensitive names and action limits. Select an existing layout with `--bench-set task=...`, `--bench-set seed=...` and `--bench-set layout=...`. A random variant replays its saved layout, including distractors. These configurations exclude real-robot tasks.
 
 The two original stacking scenes retain the V0 geometry and checks. The other 52 configurations use saved poses, metadata bounds, compound collision shapes and task-specific development checks. Simplified shapes and colors replace USD meshes and textures. Colored cues can make identification easier. Digits, switches, pegs, slots, trays, hinges and moving belts are interactive. A screw turn checks rotation while seated without simulating threads. Beads approximate liquid, hinged panels approximate cloth and scripted object motion substitutes for the support arm in imitation, mahjong and tic-tac-toe. The photo uses a miniature target. These differences affect difficulty and which actions count as completion.
+
+On both conveyors, `cpu`, `cpu-usd` and `isaac-npu` settle objects for 320 ticks before measuring lift from their settled heights. In the matching task, lifting a distractor above 5 cm invalidates the attempt even if released. See the Ascend checks in [English](ISAAC-NPU.md) or [Chinese](ISAAC-NPU.zh.md) for drive modes, replay results and limitations.
 
 The asset tests exercise one layout per configuration, advance 25 actions, check encoder movement and read three RGB-D frames. They verify startup and motion only. They do not measure a policy's success rate or establish that every task is solvable. The linked V0 report covers only the original two stacking tasks.
 

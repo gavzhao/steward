@@ -24,9 +24,11 @@ Environment variables (defaults in brackets):
   RT_SEED_GROUP          official eval --seed group [0]
   RT_SEED_RECHECK        with a seed list: auto | 1 | 0 [auto]
   RT_CAMERAS             RoboTwin cameras served [head_camera,left_camera,right_camera]
+  RT_CAMERA_TYPE         camera type of _camera_config.yml for the head and wrist cameras, or config for the task
+                         config's own (D435, 320x240) [Large_D435: 640x480, same field of view]
   RT_FRAMES              1 = save served camera strips to <out>/frames [1]
-  RT_CPU_SHADER          optional SAPIEN raster shader override on CPU-Vulkan hosts (e.g. default) [unset]
-  RT_CPU_SHADOWS         with RT_CPU_SHADER: 0 disables light shadow maps for faster CPU raster [1]
+  RT_CPU_SHADER          SAPIEN raster shader on CPU-Vulkan hosts [default]
+  RT_CPU_SHADOWS         light shadow maps are disabled for benchmark runs [0]
   RT_WARMUP_CAPTURE      1 = warm up one initial camera capture before serving HTTP [1]
   RT_SEED_INSTRUCTION    1 = seed Python random with task:key for reproducible instruction selection [1]
   STEWARD_BENCH_RENDERER auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | t3_pre93 | torch_render | module:factory [auto]
@@ -61,6 +63,7 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 OFFICIAL_EVAL_SCRIPT = "script/eval_policy.py"
+CAMERA_TYPE = os.environ.get("RT_CAMERA_TYPE", "").strip() or "Large_D435"
 EVAL_TEST_NUM = 100
 LIFT_HOME = -0.45
 LIFT_TOL = 1e-3
@@ -141,7 +144,7 @@ def _install_expert_planner_stub(root: str) -> str:
 
 def _configure_cpu_shader() -> str:
     """Optional SAPIEN raster shader override for CPU Vulkan hosts without ray tracing."""
-    shader = os.environ.get("RT_CPU_SHADER", "").strip()
+    shader = os.environ.get("RT_CPU_SHADER", "default").strip()
     if not shader:
         return "native"
     import sapien
@@ -152,7 +155,7 @@ def _configure_cpu_shader() -> str:
         if hasattr(sapien.render, name):
             setattr(sapien.render, name, lambda *_a, **_k: None)
     note = f"{shader} (RT_CPU_SHADER)"
-    if os.environ.get("RT_CPU_SHADOWS", "1") == "0":
+    if os.environ.get("RT_CPU_SHADOWS", "0") == "0":
         for name in ("add_directional_light", "add_point_light"):
             orig_light = getattr(sapien.Scene, name)
 
@@ -211,6 +214,25 @@ def _load_task_args(task_name: str, task_config: str) -> dict:
     args["right_embodiment_config"] = ecfg(args["right_robot_file"])
     args.update(eval_mode=True, render_freq=0, eval_video_save_dir=None, eval_video_log=False)
     return args
+
+
+def _select_camera_type(args: dict) -> bool:
+    """Set the head and wrist cameras of ``args`` to ``CAMERA_TYPE``; return whether their size is the task's own."""
+    if CAMERA_TYPE == "config":
+        return True
+    import yaml
+    from envs import CONFIGS_PATH
+
+    with open(os.path.join(CONFIGS_PATH, "_camera_config.yml"), "r", encoding="utf-8") as f:
+        camera_config = yaml.safe_load(f)
+    if CAMERA_TYPE not in camera_config:
+        raise SystemExit(f"RT_CAMERA_TYPE={CAMERA_TYPE!r}: expected config or one of {sorted(camera_config)}")
+    chosen = camera_config[CAMERA_TYPE]
+    keys = ("head_camera_type", "wrist_camera_type")
+    official = all(camera_config[args["camera"][k]] == chosen for k in keys)
+    args["camera"].update(dict.fromkeys(keys, CAMERA_TYPE))
+    args["head_camera_h"], args["head_camera_w"] = chosen["h"], chosen["w"]
+    return official
 
 
 def _new_task(task_name: str):
@@ -695,6 +717,7 @@ class RoboTwinPort(CalibratedCameras):
 
         t0 = time.time()
         self.episode, args, self.env = _choose_episode(task, key, task_config, seeds_spec, seed_group, seed_recheck)
+        self.official_camera_size = _select_camera_type(args)
         self.seed = self.episode["seed"]
         self.instruction = _setup_episode(self.env, task, self.seed, key, args, self.episode["info"], instruction_type)
         self.episode.pop("info", None)
@@ -1046,6 +1069,8 @@ class RoboTwinPort(CalibratedCameras):
             "setup_s": self.setup_s,
             "renderer": self.renderer_info,
             "official_comparable": self.renderer_mode == "native",
+            "camera_size": [self.cams.specs[self.camera_ids[0]][k] for k in ("width", "height")],
+            "official_camera_size": self.official_camera_size,
             "planner": self.planner_note,
             "shader": self.shader_note,
             "wall": time.time(),

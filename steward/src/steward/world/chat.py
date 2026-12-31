@@ -19,6 +19,7 @@ from steward.assembly_profile import enabled as _assembly_enabled, harness_envir
 
 import json
 import os
+import runpy
 import signal
 import subprocess
 import tempfile
@@ -29,8 +30,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
-from steward.doro import (BASE_POLICY, DEEPSEEK_MODELS, DEFAULT_EFFORTS, DEFAULT_MAX_MODEL_CALLS, DEFAULT_MODEL, GEMINI_MODELS, RESPONSES_MODELS,
-                          DoroExperience, DoroTask, api_key_env, chat_models, experience_options, model_provider, task_outcome)
+from steward.rsi import controller_name, settings_with_aliases
+from steward.rsi import (DEEPSEEK_MODELS, DEFAULT_EFFORTS, DEFAULT_MAX_MODEL_CALLS, DEFAULT_MODEL, GEMINI_MODELS, RESPONSES_MODELS,
+                          RSIExperience, RSITask, api_key_env, chat_models, experience_options, model_provider, read_policy, task_outcome)
+from steward import rsi_v11
+from steward.rsi_v9 import ROBOTWIN, ROBOTWIN_EXPERIENCE, ROBOTWIN_POLICY
 from steward.ego.identity import EgoIdentity, EgoTarget
 from steward.ego.skill_catalog import PUBLIC_SKILLS
 from steward.embodiments import EMBODIMENTS
@@ -244,6 +248,19 @@ def robot_brief(identity: EgoIdentity | None) -> str:
                 + "按当前提供的工具和已确认的能力执行任务。\n\n" + ROBOT_FOLLOW_UP)
 
     label = identity.robot_id.removeprefix("w:")
+    if identity.universal:
+        agentic = Path(__file__).resolve().parents[3] / "experiments" / "agentic"
+        if "move_arms" in identity.skills:
+            guidance = (agentic / "universal" / "prompt.txt").read_text(encoding="utf-8")
+        else:
+            guidance = (
+                "先用 ego_state 和 ego_estimator_inspect 查看机器人状态和回调接口。"
+                "运动前，在本局自行编写 Python 并成功执行 ego_run_python(sam=true)，根据实际 RGB-D 和标定核对目标。"
+                "用 ego_plugin_install 同时安装 on_estimate、on_plan、on_motion，分别负责持续观测、审查计划、监控执行。"
+                "用 ego_predict 预测，确认回执可行后再用 skill_run。运动后重新观测，核对任务目标。"
+            )
+        return (f"你是机器人 {label}，机体 {identity.embodiment}。当前可用技能有{'、'.join(identity.skills)}。"
+                + _ROBOT_CONTROL_BRIEF + guidance + "\n\n" + ROBOT_FOLLOW_UP)
     if (identity.embodiment == "steward-bot" and not identity.arms and identity.prediction
             and identity.head_recording and set(PUBLIC_SKILLS) <= set(identity.skills)):
         return (f"你是家用服务机器人 {label}。" + _ROBOT_CONTROL_BRIEF + _STEWARD_BODY_BRIEF
@@ -337,6 +354,11 @@ def load_env_file(path: Path) -> dict[str, str]:
     return out
 
 
+def robot_settings(path: Path) -> dict[str, str]:
+    """Shell settings override the same option in the deployment file, including old spellings."""
+    return settings_with_aliases(load_env_file(path)) | settings_with_aliases(os.environ)
+
+
 @dataclass
 class ChatConfig:
     """Where the harnesses live. ``robot_home`` / ``ego_api`` may be unset to disable robot chat."""
@@ -349,10 +371,10 @@ class ChatConfig:
     ego_api: str | None = None  # standalone chat clients without a World Host
     timeout_s: float = TURN_BUDGET_S  # wall seconds a turn may run before it is ended
     stop_wait_s: float = 15.0  # how long a stopped turn may take to end before a new task gives up on it
-    doro_home: Path | None = None
-    doro_policy: str = BASE_POLICY
-    doro_experience: Path | None = None
-    doro_max_model_calls: int | None = None
+    rsi_home: Path | None = None
+    rsi_policy: str | None = None  # Select the built-in policy when the robot identity is known.
+    rsi_experience: Path | None = None
+    rsi_max_model_calls: int | None = None
     controller: str = "robot-1"
 
 
@@ -373,8 +395,8 @@ class _Agent:
     session_id: str | None = None
     busy: bool = False
     turn_error: str | None = None
-    doro_outcome: dict | None = None
-    doro_task: DoroTask | None = None
+    rsi_outcome: dict | None = None
+    rsi_task: RSITask | None = None
     proc: subprocess.Popen | None = None
     cancellation: threading.Event | None = None
     # What the harness is waiting on during a busy turn: ``llm`` while the model answers,
@@ -408,11 +430,14 @@ class HarnessChat:
     def __init__(self, config: ChatConfig | None, wca_url: Callable[[], str], scenario_verdict=None):
         self._scenario_verdict = scenario_verdict
         self._experience_choice = "default"
+        self._robotwin = False
+        self._rsi_version = None
         self.config = config
         self.controller = "robot-1"
         self._lock = threading.Lock()
         self._entries: list[_Entry] = []
         self.benchmark_tools: list[tuple[int, dict]] | None = None
+        self.trajectory_directory: Path | None = None
         self._next_id = 1
         self.agents: dict[str, _Agent] = {}
         self._seen_alerts: set[int] = set()
@@ -429,8 +454,7 @@ class HarnessChat:
             key="robot", label="机器人", profile="ego", home=robot_home,
             cwd=(robot_home / "workspace") if robot_home else config.cwd,
             brief=robot_brief(None), follow_up=ROBOT_FOLLOW_UP,
-            patch=lambda: (f"- id: steward-ego-runtime\n  config:\n    endpoint: {json.dumps(self.robot_endpoint)}\n"
-                           f"    owner: {ROBOT_OWNER}\n"),
+            patch=self._robot_patch,
             before_turn=lambda: self._robot_control("acquire"),
             after_turn=lambda: self._robot_control("release"),
             on_failure=lambda message: self._robot_alert(message),
@@ -441,39 +465,52 @@ class HarnessChat:
 
     def validate_controller(self, controller: str) -> None:
         """Check a requested controller before disrupting the active episode."""
-        if controller not in ("robot-1", "doro-bot"):
+        if controller not in ("robot-1", "rsi"):
             raise HttpError(400, f"unknown controller: {controller}")
         if controller == self.controller:
             return
         if not self.config:
             raise HttpError(503, "robot chat is disabled")
-        home, profile = ((self.config.doro_home, "doro") if controller == "doro-bot"
+        home, profile = ((self.config.rsi_home, "rsi") if controller == "rsi"
                          else (self.config.robot_home, "ego"))
         if home is None or not (home / "profiles" / profile / "package.json").is_file():
             raise HttpError(503, f"{controller} profile missing; run setup-dsh-profiles")
 
     def select_controller(self, controller: str) -> None:
         """Select a fresh controller session while the host has paused robot task admission."""
+        controller = controller_name(controller)
         self.validate_controller(controller)
         with self._lock:
             agent = self.agents["robot"]
             if agent.busy:
                 raise HttpError(409, "a robot turn is still running")
             self.controller = controller
-            doro = controller == "doro-bot"
-            agent.home = self.config.doro_home if doro else self.config.robot_home
-            agent.profile = "doro" if doro else "ego"
+            rsi = controller == "rsi"
+            agent.home = self.config.rsi_home if rsi else self.config.robot_home
+            agent.profile = "rsi" if rsi else "ego"
             agent.cwd = agent.home / "workspace" if agent.home else self.config.cwd
             agent.session_id = agent.turn_error = None
-            agent.doro_task = agent.doro_outcome = None
+            agent.rsi_task = agent.rsi_outcome = None
             self._refresh_robot_brief()
 
     def _refresh_robot_brief(self) -> None:
         agent = self.agents["robot"]
         identity = self._robot_target.identity if self._robot_target else None
-        if self.controller == "doro-bot":
-            agent.label = "doro-bot"
-            agent.brief = self.config.doro_policy + "\n\n" + ROBOT_FOLLOW_UP
+        self._robotwin = False
+        self._rsi_version = None
+        if self.controller == "rsi":
+            built_in = None
+            if identity and identity.embodiment in (ROBOTWIN, rsi_v11.ROBOCASA):
+                settings = robot_settings(self.config.env_file)
+                self._rsi_version = rsi_v11.builtin_version(identity.embodiment, settings)
+                self._robotwin = identity.embodiment == ROBOTWIN and self._rsi_version is not None
+                if self._robotwin:
+                    built_in = ROBOTWIN_POLICY
+                elif self._rsi_version == "v11":
+                    built_in = rsi_v11.POLICY
+            agent.label = "RSI"
+            policy = self.config.rsi_policy or read_policy(built_in)
+            agent.brief = policy + "\n\n" + ROBOT_FOLLOW_UP
         else:
             agent.label = identity.robot_id.removeprefix("w:") if identity else "机器人"
             agent.brief = robot_brief(identity)
@@ -498,8 +535,8 @@ class HarnessChat:
             self._refresh_robot_brief()
             agent.session_id = None
             agent.turn_error = None
-            agent.doro_outcome = None
-            agent.doro_task = None
+            agent.rsi_outcome = None
+            agent.rsi_task = None
             self._seen_alerts.clear()
 
     def suspend_robot(self) -> None:
@@ -549,31 +586,33 @@ class HarnessChat:
                 agents["robot"].update(robot)
             for agent in agents.values():
                 agent["modelOptions"] = {"default": "", "models": {"": (), SYS2_MODEL: ()}}
-            if self.controller == "doro-bot":
-                default = self._doro_default_model()
-                agents["robot"]["defaultMaxModelCalls"] = self._doro_budget()
+            if self.controller == "rsi":
+                default = self._rsi_default_model()
+                agents["robot"]["defaultMaxModelCalls"] = self._rsi_budget()
                 agents["robot"]["modelOptions"] = {"default": default, "models": chat_models(default) | {SYS2_MODEL: ()},
                                                    "featured": RESPONSES_MODELS, "deepseek": DEEPSEEK_MODELS, "gemini": GEMINI_MODELS}
         return {"agents": agents, "messages": messages}
 
-    def _experience_options(self, home: Path, workspace: Path, settings: dict) -> dict[str, DoroExperience]:
+    def _experience_options(self, home: Path, workspace: Path, settings: dict) -> dict[str, RSIExperience]:
         options = experience_options(home)
-        if self.config.doro_experience is not None:
-            default = DoroExperience(self.config.doro_experience.resolve(), None)
-        elif settings.get("DORO_EXPERIENCE_FILE"):
-            default = DoroExperience((workspace / settings["DORO_EXPERIENCE_FILE"]).resolve(), None)
+        if self.config.rsi_experience is not None:
+            default = RSIExperience(self.config.rsi_experience.resolve(), None)
+        elif settings.get("RSI_EXPERIENCE_FILE"):
+            default = RSIExperience((workspace / settings["RSI_EXPERIENCE_FILE"]).resolve(), None)
+        elif self._robotwin:
+            default = RSIExperience(ROBOTWIN_EXPERIENCE, None)
         else:
             return options
         latest = options.pop("default")
         return {"default": default, "latest": latest, **options}
 
     def select_experience(self, choice: str) -> dict:
-        """Select the source for subsequent Doro tasks on this console."""
+        """Select the source for subsequent RSI tasks on this console."""
         with self._lock:
-            if self.controller != "doro-bot":
-                raise HttpError(409, "当前控制器未使用 Doro 经验")
+            if self.controller != "rsi":
+                raise HttpError(409, "当前控制器未使用 RSI 经验")
             agent = self.agents["robot"]
-            settings = load_env_file(self.config.env_file) | os.environ
+            settings = robot_settings(self.config.env_file)
             options = self._experience_options(agent.home, agent.cwd, settings)
             if not isinstance(choice, str) or choice not in options:
                 raise HttpError(400, "请选择列表中的经验")
@@ -584,19 +623,18 @@ class HarnessChat:
             self._experience_choice = choice
         return {"selected": choice}
 
-    def doro_context(self, task_id: str, after: int) -> dict:
+    def rsi_context(self, task_id: str, after: int) -> dict:
         """Return shared lessons and only the admitted task's trajectory, including while it is running."""
         with self._lock:
             agent = self.agents.get("robot")
-            if self.controller != "doro-bot" or agent is None or agent.home is None:
-                raise HttpError(404, "当前控制器没有 Doro 任务记录")
-            task = agent.doro_task
-            home, workspace = agent.home, agent.cwd
+            if self.controller != "rsi" or agent is None or agent.home is None:
+                raise HttpError(404, "当前控制器没有 RSI 任务记录")
+            task = agent.rsi_task
             selected = self._experience_choice
             status = ("running" if agent.busy else "error" if agent.turn_error else
-                      "stopped" if agent.cancellation else (agent.doro_outcome or {}).get("reason", "ended"))
-            settings = load_env_file(self.config.env_file) | os.environ
-        options = self._experience_options(home, workspace, settings)
+                      "stopped" if agent.cancellation else (agent.rsi_outcome or {}).get("reason", "ended"))
+            settings = robot_settings(self.config.env_file)
+            options = self._experience_options(agent.home, agent.cwd, settings)
         try:
             experience = options[selected]
             lessons = {**experience.source(), "text": experience.text()}
@@ -614,15 +652,15 @@ class HarnessChat:
         return {"experience": lessons, "selected": selected, "memory": memory,
                 "options": [{"id": key, **source.source()} for key, source in options.items()]}
 
-    def _doro_default_model(self) -> str:
-        settings = load_env_file(self.config.env_file) | os.environ
-        return settings.get("DORO_MODEL") or DEFAULT_MODEL
+    def _rsi_default_model(self) -> str:
+        settings = robot_settings(self.config.env_file)
+        return settings.get("RSI_MODEL") or (rsi_v11.MODEL if self._rsi_version == "v11" else DEFAULT_MODEL)
 
-    def _doro_budget(self, requested: int | None = None) -> int:
-        value = requested if requested is not None else self.config.doro_max_model_calls
+    def _rsi_budget(self, requested: int | None = None) -> int:
+        value = requested if requested is not None else self.config.rsi_max_model_calls
         if value is None:
-            settings = load_env_file(self.config.env_file) | os.environ
-            raw = settings.get("DORO_MAX_MODEL_CALLS", str(DEFAULT_MAX_MODEL_CALLS))
+            settings = robot_settings(self.config.env_file)
+            raw = settings.get("RSI_MAX_MODEL_CALLS", str(DEFAULT_MAX_MODEL_CALLS))
             value = int(raw) if raw.isascii() and raw.isdigit() and len(raw) <= 16 else 0
         if type(value) is not int or not 1 <= value <= 2**53 - 1:
             raise HttpError(400, "模型调用上限须为正的安全整数")
@@ -646,16 +684,16 @@ class HarnessChat:
                 patch += ("- id: steward-ego-reflection\n  config:\n"
                           "    effort: {act: '', instruction: '', recover: '', shallow: '', deep: '', checkpoint: ''}\n")
             return patch
-        if effort is None and (model is None or (model == "" and self.agents[key].profile != "doro")):
+        if effort is None and (model is None or (model == "" and self.agents[key].profile != "rsi")):
             return ""
-        if key != "robot" or self.controller != "doro-bot":
+        if key != "robot" or self.controller != "rsi":
             raise HttpError(400, "请选择当前对话支持的模型和思考强度。")
-        default = self._doro_default_model()
+        default = self._rsi_default_model()
         models = chat_models(default)
         if model is None:
             model = default
         if not isinstance(model, str) or model not in models:
-            raise HttpError(400, "请选择 Doro 模型列表中的模型。")
+            raise HttpError(400, "请选择 RSI 模型列表中的模型。")
         if effort is not None and effort not in models[model]:
             raise HttpError(400, f"{model} 不支持所选思考强度。")
         provider = model_provider(model)
@@ -666,7 +704,7 @@ class HarnessChat:
         return patch
 
     def _check_selected(self, key: str, controller: str | None) -> None:
-        if key == "robot" and controller is not None and controller != self.controller:
+        if key == "robot" and controller is not None and controller_name(controller) != self.controller:
             raise HttpError(409, "the active robot controller changed")
 
     def send(self, key: str, text: str, *, controller: str | None = None,
@@ -680,27 +718,31 @@ class HarnessChat:
         agent = self.agents[key]
         with self._lock:
             self._check_selected(key, controller)
-            if max_model_calls is not None and agent.profile != "doro":
-                raise HttpError(400, "模型调用上限仅适用于 Doro 任务")
-            if agent.profile == "doro":
-                settings = load_env_file(self.config.env_file) | os.environ
-                if model is None and settings.get("DORO_MODEL") == SYS2_MODEL:
+            if max_model_calls is not None and agent.profile != "rsi":
+                raise HttpError(400, "模型调用上限仅适用于 RSI 任务")
+            if agent.profile == "rsi":
+                settings = robot_settings(self.config.env_file)
+                if self._rsi_version == "v11" and model is None and not settings.get("RSI_MODEL"):
+                    model = rsi_v11.MODEL
+                    if reasoning_effort is None:
+                        reasoning_effort = rsi_v11.EFFORT
+                if model is None and settings.get("RSI_MODEL") == SYS2_MODEL:
                     model = SYS2_MODEL
             model_patch = self._model_patch(key, model, reasoning_effort)
             reason = self.unavailable_reason(key)
             if reason:
                 raise HttpError(503, reason)
-            if agent.profile == "doro" and model != SYS2_MODEL:
-                key_env = api_key_env(model or settings.get("DORO_MODEL") or DEFAULT_MODEL, settings)
+            if agent.profile == "rsi" and model != SYS2_MODEL:
+                key_env = api_key_env(model or settings.get("RSI_MODEL") or DEFAULT_MODEL, settings)
                 if not settings.get(key_env):
                     raise HttpError(503, f"请在服务器环境变量或 steward/.env 中配置 {key_env}，再发送消息。")
             if agent.busy:
                 raise HttpError(409, f"{agent.label} is still working on the previous message")
             verdict = None
-            if agent.profile == "doro":
+            if agent.profile == "rsi":
                 if self._scenario_verdict:
                     verdict = self._scenario_verdict(submitted)
-                memory = (agent.home / "doro-memory" / f"{uuid4().hex}.jsonl").resolve()
+                memory = (agent.home / "rsi-memory" / f"{uuid4().hex}.jsonl").resolve()
                 options = self._experience_options(agent.home, agent.cwd, settings)
                 if self._experience_choice not in options:
                     raise HttpError(409, "所选经验已移除，请重新选择")
@@ -709,11 +751,11 @@ class HarnessChat:
                     lessons = source.text()
                 except (OSError, UnicodeError) as error:
                     raise HttpError(409, "无法读取所选经验文件，请重新选择") from error
-                agent.doro_task = DoroTask(memory, text, source, self._doro_budget(max_model_calls), lessons)
+                agent.rsi_task = RSITask(memory, text, source, self._rsi_budget(max_model_calls), lessons)
             agent.busy = True
             agent.cancellation = None
             agent.turn_error = None
-            agent.doro_outcome = None
+            agent.rsi_outcome = None
             self._set_wait(agent, "llm")
             entry = self._add(key, "user", text)
             first = agent.session_id is None
@@ -740,7 +782,7 @@ class HarnessChat:
             if agent.busy:
                 raise HttpError(409, "cannot start a new conversation while a message is running")
             agent.session_id = None
-            agent.doro_task = agent.doro_outcome = None
+            agent.rsi_task = agent.rsi_outcome = None
             self._add(key, "system", f"已开始新的 {agent.label} 会话")
         return {"reset": True}
 
@@ -752,7 +794,7 @@ class HarnessChat:
             for agent in self.agents.values():
                 if not agent.busy:
                     agent.session_id = None
-                    agent.doro_task = agent.doro_outcome = None
+                    agent.rsi_task = agent.rsi_outcome = None
 
     def cancel(self, key: str, *, controller: str | None = None) -> dict:
         """Stop the running turn of one harness; robot control is released when the turn ends."""
@@ -813,6 +855,17 @@ class HarnessChat:
                 _terminate(proc)
 
     # -------------------------------------------------------------- internals
+    def _robot_patch(self) -> str:
+        """Select R24 tools only for a connected Universal endpoint."""
+        patch = (f"- id: steward-ego-runtime\n  config:\n    endpoint: {json.dumps(self.robot_endpoint)}\n"
+                 f"    owner: {ROBOT_OWNER}\n")
+        identity = self._robot_target.identity if self._robot_target else None
+        if identity and identity.universal:
+            root = Path(__file__).resolve().parents[3] / "experiments" / "agentic"
+            overlay = runpy.run_path(str(root / "lite_policy.py"))["tool_overlay"]()
+            patch += "    timeoutMs: 220000\n" + overlay
+        return patch
+
     def _robot_control(self, action: str) -> None:
         target = self._robot_target
         if target is not None and target.identity is not None and action == "acquire":
@@ -901,12 +954,16 @@ class HarnessChat:
         if agent.session_id:
             args += ["--session-id", agent.session_id]
         args.append("-")
-        if agent.profile == "doro":
-            env = load_env_file(cfg.env_file) | os.environ | {"DSH_HOME": str(agent.home)}
-            memory = agent.doro_task.memory
-            env["DORO_MEMORY_FILE"] = str(memory)
-            env["DORO_EXPERIENCE_FILE"] = ""
-            env["DORO_MAX_MODEL_CALLS"] = str(agent.doro_task.max_model_calls)
+        if agent.profile == "rsi":
+            env = robot_settings(cfg.env_file) | {"DSH_HOME": str(agent.home)}
+            if self._rsi_version:
+                env["RSI_VERSION"] = self._rsi_version
+            memory = agent.rsi_task.memory
+            env["RSI_MEMORY_FILE"] = str(memory)
+            if self.trajectory_directory is not None:
+                env["STEWARD_TRAJECTORY_DIR"] = str(self.trajectory_directory)
+            env["RSI_EXPERIENCE_FILE"] = ""
+            env["RSI_MAX_MODEL_CALLS"] = str(agent.rsi_task.max_model_calls)
         elif _assembly_enabled():
             env = harness_environment(load_env_file(cfg.env_file)) | {"DSH_HOME": str(agent.home)}
         else:
@@ -919,11 +976,11 @@ class HarnessChat:
         controlled = False
         lessons_file = None
         try:
-            if agent.profile == "doro" and agent.doro_task.experience.path is not None:
+            if agent.profile == "rsi" and agent.rsi_task.experience.path is not None:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as fh:
                     lessons_file = Path(fh.name)
-                    fh.write(agent.doro_task.experience_text)
-                env["DORO_EXPERIENCE_FILE"] = str(lessons_file)
+                    fh.write(agent.rsi_task.experience_text)
+                env["RSI_EXPERIENCE_FILE"] = str(lessons_file)
             if agent.before_turn is not None:
                 agent.before_turn()
                 controlled = True
@@ -933,7 +990,8 @@ class HarnessChat:
                                                  encoding="utf-8", errors="replace",  # dsh speaks UTF-8; the Windows
                                                  start_new_session=True)  # locale (GBK) would kill the reader
             prefix = agent.brief if first else agent.follow_up
-            if first and agent.key == "robot" and self.controller == "robot-1":
+            if (first and agent.key == "robot" and self.controller == "robot-1"
+                    and not (self._robot_target and self._robot_target.identity and self._robot_target.identity.universal)):
                 # Reflection quotes the text after the last follow_up marker as the instruction.
                 prefix = prefix.removesuffix(agent.follow_up) + capabilities_digest(agent.home) + agent.follow_up
             err_reader = threading.Thread(target=lambda: stderr_tail.extend(proc.stderr), daemon=True)
@@ -971,37 +1029,41 @@ class HarnessChat:
             finally:
                 timer.cancel()
             err_reader.join(2)
-            if timed_out and self.controller == "doro-bot" and agent.key == "robot":
-                self._report(agent, f"Doro exceeded its {cfg.timeout_s:g} second turn budget")
+            if timed_out and self.controller == "rsi" and agent.key == "robot":
+                self._report(agent, f"RSI exceeded its {cfg.timeout_s:g} second turn budget")
             elif timed_out:
                 with self._lock:
                     self._add(agent.key, "system",
                               f"{agent.label} 回合预算（{cfg.timeout_s:.0f} 秒）到时，本轮已按设计结束，非异常")
-            elif (agent.profile == "doro" and received_final and agent.cancellation is None
+            elif (agent.profile == "rsi" and received_final and agent.cancellation is None
                   and (code == 0 or (code == 1 and blocked))):
                 try:
                     outcome = task_outcome(memory)
                     if blocked and outcome["reason"] != "model_call_limit":
-                        raise ValueError("Doro task blocked before completion")
+                        raise ValueError("RSI task blocked before completion")
                 except (OSError, ValueError) as exc:
-                    self._report(agent, f"Doro 任务记录不完整：{exc}")
+                    self._report(agent, f"RSI 任务记录不完整：{exc}")
                 else:
                     if verdict is not None:
                         try:
                             row = verdict()
                             if row is not None:
-                                directory = memory.parent.parent / "doro-verdicts"
+                                directory = memory.parent.parent / "rsi-verdicts"
                                 directory.mkdir(parents=True, exist_ok=True)
                                 destination = directory / (memory.stem + ".json")
                                 temporary = destination.with_suffix(".tmp")
-                                temporary.write_text(json.dumps(row | {"doroOutcome": outcome}, ensure_ascii=False) + "\n", encoding="utf-8")
+                                temporary.write_text(json.dumps(row | {"rsiOutcome": outcome}, ensure_ascii=False) + "\n", encoding="utf-8")
                                 temporary.replace(destination)
                         except (OSError, ValueError, RuntimeError) as error:
                             self.post_note(agent.key, f"本轮 World 评分未能保存：{error}")
                     with self._lock:
-                        agent.doro_outcome = outcome
-                        self._add(agent.key, "system", outcome["summary"])
-            elif agent.cancellation is None and (agent.profile == "doro" or code != -15) and (code != 0 or not received_final):
+                        agent.rsi_outcome = outcome
+                        if self._rsi_version == "v11" and outcome["reason"] == "completed":
+                            if outcome["summary"] != last_text:
+                                self._add(agent.key, "assistant", outcome["summary"])
+                        else:
+                            self._add(agent.key, "system", outcome["summary"])
+            elif agent.cancellation is None and (agent.profile == "rsi" or code != -15) and (code != 0 or not received_final):
                 detail = "".join(stderr_tail[-6:]).strip()
                 if not detail:
                     detail = (f"exit code {code}" if code else
@@ -1022,11 +1084,11 @@ class HarnessChat:
             if cancellation is not None:
                 cancellation.wait()
             if controlled and agent.after_turn is not None:
-                if agent.profile == "doro":
+                if agent.profile == "rsi":
                     try:
                         call("POST", f"{self.robot_endpoint}/skill/stop", {})
                     except (HttpError, OSError) as exc:
-                        self._report(agent, f"结束 Doro 任务时无法确认机器人已停止：{exc}")
+                        self._report(agent, f"结束 RSI 任务时无法确认机器人已停止：{exc}")
                 try:
                     agent.after_turn()
                 except (HttpError, OSError) as exc:

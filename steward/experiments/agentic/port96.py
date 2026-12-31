@@ -1,6 +1,7 @@
 """Run independent PR #96 validation or RSI train episodes on the same NPU ports."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -154,6 +155,7 @@ def select(g, i, card=None, renderer=None):
     if card is not None:
         env["NPU_DEVICE"] = str(card)
         row["renderer"] = configure(g, requested, env, SRC.parent)
+        row["renderer_pipeline"] = env["STEWARD_RENDER_PIPELINE"]
         # The asset catalog may still contain adapters from before the T4 changes.
         for pos, arg in enumerate(argv):
             if arg.startswith("adapters/benchmarks/") and arg.endswith(".py"):
@@ -255,7 +257,9 @@ def ready(d, proc, p, timeout=240):
             identity = json.loads(get(p, "/identity"))
             if (d / "port/eval.json").exists():
                 return identity
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.BadStatusLine):
+            # The loopback listener can echo GET /identity during startup.
+            # Only retry this read-only readiness probe, within its original deadline.
             pass
         time.sleep(.7)
     raise TimeoutError("port startup")

@@ -1,26 +1,60 @@
-# steward-rsi: self-improvement rounds for the toy-assembly task
+# Universal RSI
 
 English | [中文](README.zh.md)
 
-This optional package is the loop that came out of iterating on the toy airplane: run a batch of whole episodes, score every episode stage by stage (part placed, holes aligned, screw seated, finished), ask a strong model which stage is worst and what single change to try, verify that change from an intermediate state, then run a whole-episode regression before keeping it. It runs on a multi-card GPU or Ascend NPU machine. It uses only the Python standard library and changes nothing in Steward.
+Universal RSI provides a single command for experience rehearsal, benchmark evaluation and verified policy evolution. The existing `steward-rsi` command remains available. The `evolve` command uses the three-role runtime in [agentic](../experiments/agentic/README.md).
 
-## What you can do with it
+## Roles and authentication for `evolve`
+
+When you run `python -m steward_rsi evolve`, the controller schedules tasks, records evidence and applies promotion rules. Three roles execute tasks, propose changes and review candidates.
+
+| Role | Responsibility | Model and authentication |
+| --- | --- | --- |
+| **Explorer** | Operates the robot, writes Python during each episode and records observations and actions. | Set `DEEPSEEK_API_KEY` in each worker's local environment for the Ego Harness. |
+| **Evolver** | Studies public episodes, proposes changes and revises candidates after review. | Uses the controller's Codex login by default. `RSI_EVOLVER_MODEL` overrides `RSI_CODEX_MODEL`. Only Evolver can use a separate key file through `RSI_EVOLVER_AUTH=api_key` and `RSI_EVOLVER_KEY_FILE`. |
+| **Verifier** | Reviews the candidate and test plan before the pilot, assesses pilot outcomes and reviews public results if the candidate reaches full evaluation. | Each review starts a fresh Codex session on the controller. `RSI_CODEX_MODEL` selects the model and defaults to the CLI's model. |
+
+Evolver and Verifier can use the same model while keeping their sessions independent. `evolve` ignores the `[advisor]` settings in `rsi.toml`. Verifier reviews only public evidence. The controller runs the 12 final cases separately and applies the [promotion rules](../experiments/agentic/RSI.md).
+
+## Start a Universal RSI campaign
+
+Use Python 3.11 or later at the repository root. The offline check verifies the public panel, policy and protocol. It creates no campaign and needs no SSH, robot, model or accelerator.
+
+```bash
+python -m pip install -e "steward/rsi[evolution]"
+python -m steward_rsi evolve --profile research --rounds 3 --controls 3 --memory v0 --state-dir ./runs/first --dry-run
+python -m steward_rsi evolve --profile research --controls 3 --memory v0 --worker-env
+```
+
+Copy the printed switches into each worker's trusted local configuration before staging. Follow the [worker setup](../experiments/agentic/RSI.md) and [research setup](../experiments/agentic/RESEARCH.md) for private paths, models, images, SSH and device allocation. Run the first `evolve` command without `--dry-run` on the controller. Preserve the same options to resume. Select an approved policy for a fresh campaign with `--baseline /absolute/path/to/approved.json` and set `RSI_BASELINE` to a local copy on each worker.
+
+| Command | Purpose |
+| --- | --- |
+| `evolve` | Run Explorer, Evolver and Verifier with a fixed policy and 1 to 99 rounds. Profiles are `research` (default, slim Lite with code editing), `lite` (bidirectional Lite) and `bridge`. |
+| `round` and `rehearse` | Run the existing configured benchmark or assembly loop, inspect episode scores and rehearse World-ICL experience. |
+| `replay TAG CELL [--packet CELL]` | Send a recorded public Explorer program and a recorded sensor packet to the research worker's isolated diagnostic runtime. This checks code against recorded inputs without advancing a simulator. |
+| `report ./runs/first` | Read aggregate public results locally. Rounds without a full public evaluation have no success rate. |
+
+The default `--backend broker` uses the controller's existing research tools. `--backend native` requires research mode, a configured Evolver model and a pinned development image. `--memory off` is the default. `--memory v0` adds the same bundled World-ICL retrieval used by the benchmark runner to every paired Explorer prompt. The controller pins the retrieval code and library digest. The worker records the selected cards and verifies the prompt again after execution. Rehearsal updates cannot change an active campaign.
+
+With `--controls 3` (default), each public task gets three independently scored baseline runs. The first valid run in slot order agreeing with the majority supplies the actual evidence. `--controls 1` retains the original single control. Keep the 48 public tasks separate from the final 12 verifier cases. Only changed outcomes receive a candidate retest. `first_net` measures the difference in first-pass successes, while `stable_net` counts confirmed gains minus confirmed losses after exposure checks. A verified repair can be promoted without improving the success rate. The [promotion rules](../experiments/agentic/RSI.md) govern both paths.
+
+## Run assembly episodes with `round`
+
+This tutorial covers the assembly example for `python -m steward_rsi round`. Skip it when running the three-role `evolve` command. Assembly scoring tracks parts, holes and screws. You can test a change from an intermediate state before a full episode regression.
+
+### Choose an assembly task
 
 1. **Reproduce the airplane.** The default task. From scratch on GPU, all four screws are seated in about 6 to 7 of 100 episodes, so run a batch: 8, 32 or 64 episodes on an 8-card machine give you successful episodes to look at.
 2. **Keep iterating.** Each round finds the weakest stage and improves it; see [One improvement iteration](#one-improvement-iteration). The next stage to work on is aligning the landing-gear holes.
 3. **Try the car, or another task.** The car kit sits on the second table of the same scene: set `[task].name = "car"` and run the same loop.
 4. **Make it general.** Put several tasks into the loop and keep only the changes that help all of them. Skills that carry over to many tasks are general skills. Hold out some unseen tasks that take no part in the iteration and use them only for checking.
 
-## Two models, two keys
+### Model settings for the assembly example
 
-| Role | What it does | Where its key goes |
-| --- | --- | --- |
-| **Controller** | Drives the robot step by step inside each episode (the robot's Ego Harness). Steward's Harness talks to DeepSeek, so you need a **DeepSeek** API key. | `steward/.env` (see [Step 2](#step-2-controller-key-and-model)) |
-| **Advisor** | After a batch, reads the funnel, event digests and frames and suggests the next change. Choose **one** of Claude, OpenAI (GPT) or DeepSeek. | `steward/rsi/rsi.toml` (see [Step 3](#step-3-advisor-key)) |
+In this example, the controller drives the robot and the advisor suggests improvements after the batch. Use `round --no-review` to skip this review. The default controller uses the DeepSeek settings in [Step 2](#step-2-controller-key-and-model). The advisor reads credentials from `rsi.toml` or the environment variable named by `api_key_env` in [Step 3](#step-3-advisor-key). To share a DeepSeek key, also set `DEEPSEEK_API_KEY` in the shell running `round` because the advisor does not read `steward/.env`.
 
-The two roles may share one DeepSeek key. The advisor reads its key from `rsi.toml` or from the environment variable named in `api_key_env`, and does not read `steward/.env`; so put the key in `steward/.env` for the controller, select `provider = "deepseek"` in `rsi.toml`, and either write the same key into `[deepseek].api_key` or export `DEEPSEEK_API_KEY` in the shell that runs `steward_rsi`.
-
-## Prerequisites
+### Prerequisites
 
 - A multi-card Linux machine (the example configuration assumes 8 cards; change `[machine].devices` to match yours): NVIDIA GPUs with EGL rendering, or Ascend NPUs with the optional [`steward-npu`](../npu/README.md) package installed in the simulation environment.
 - Steward's own requirements (see [Running the toy-assembly evaluation yourself](../docs/assembly-profile.md) ([中文](../docs/assembly-profile.zh.md))): Python 3.11+, `uv`, Node.js and pnpm, a MuJoCo setup that can render.
@@ -30,7 +64,7 @@ The two roles may share one DeepSeek key. The advisor reads its key from `rsi.to
 
 Every command below starts in the repository root, and every path is relative to it. A block that changes directory says so and returns to the root at its end.
 
-## Step 1: install Steward
+### Step 1: install Steward
 
 ```sh
 cd steward
@@ -42,7 +76,7 @@ cd ..                               # back to the repository root
 
 `setup-dsh-profiles.sh` creates the robot Harness home `steward/var/dsh/robot-1` with the profile `ego` (or under `$STEWARD_DSH_VAR/robot-1` if you set that variable).
 
-## Step 2: controller key and model
+### Step 2: controller key and model
 
 1. Key. Create `steward/.env` (git-ignored) with:
 
@@ -62,11 +96,11 @@ cd ..                               # back to the repository root
        # reasoningEffort: high   # optional; omitted means the provider default
    ```
 
-   The per-step reasoning effort of the robot's reflection plugin is set in `steward/dsh/packages/dsh-bundle-ego/cordis.patch.yml` (`steward-ego-reflection` → `effort`, all `low` as shipped).
+   The per-step reasoning effort of the robot's reflection plugin is set in `steward/dsh/packages/dsh-bundle-doro/cordis.patch.yml` (`steward-ego-reflection` → `effort`, all `low` as shipped).
 
 `python -m steward_rsi check` reports whether the controller key is present in `steward/.env` and whether the `ego` profile exists and overrides the model; it never prints the key.
 
-## Step 3: advisor key
+### Step 3: advisor key
 
 ```sh
 cp steward/rsi/rsi.example.toml steward/rsi/rsi.toml    # rsi.toml is git-ignored
@@ -84,7 +118,7 @@ The model names in `rsi.example.toml` are placeholders: `claude-opus-5-5`, `REPL
 
 Relative paths inside `rsi.toml` (`output_dir`, `start_state_dir`, ...) are resolved against `steward/rsi/`, the directory that holds the file. Also set `[machine]` (backend, devices, episodes per device, wall-clock limit, the simulation Python) and `[task]` (`name = "airplane"` or `"car"`, seeds; the number of seeds is the number of episodes in the batch).
 
-## Step 4: install this package
+### Step 4: install this package
 
 In any Python 3.11+ environment (the simulation environment is fine):
 
@@ -93,7 +127,7 @@ python -m pip install --no-deps -e steward/rsi
 # or, without installing:  export PYTHONPATH=$PWD/steward/rsi/src
 ```
 
-## Five-minute start: check, then a round
+### Five-minute start: check, then a round
 
 `STEWARD_RSI_CONFIG` names the configuration file for every command (`--config` does the same per command):
 
@@ -123,7 +157,7 @@ steward/rsi/runs/baseline/
 
 What `run` does per episode: builds the toy-assembly assets in a private data root; copies the robot Harness home so sessions and saved capabilities do not leak between episodes; starts `python -m steward.cli up` (GPU) or `python -m steward_npu up` (NPU) with `--no-dispatch-task`, its own ports and its card (`CUDA_VISIBLE_DEVICES`/`MUJOCO_EGL_DEVICE_ID`, or `NPU_DEVICE`); sends the task file to the robot through the console chat; samples the World State every 30 s; and ends the episode when the robot's turn ends (the chat accepted the task and then reports the robot not busy), the world exits, or the wall-clock limit is reached. The robot's error and system messages from the chat during the turn go into `episode.json` as `endMessages`. It then saves the final state and stops the process group it started. It never signals processes it did not start. Ctrl-C or SIGTERM ends every running episode, including one that is still building assets. In `--dry-run` output and `plan.json`, values of `[machine].env` variables whose names contain `KEY`, `TOKEN`, `SECRET` or `PASSWORD` appear as `<redacted>`; the episodes receive the real values.
 
-## One improvement iteration
+### One improvement iteration
 
 1. **Baseline.** Run a round from scratch (no `start_state_dir`). Read `score/funnel.md` and `score/advice.md`.
 2. **Pick one change.** The advice answers four fixed questions: the worst stage with counts, the most likely cause, exactly one change and where to make it (task text, operator note, skill parameter or `STEWARD_*` setting), and how to verify it from an intermediate state. Make that one change only.
@@ -137,7 +171,7 @@ What `run` does per episode: builds the toy-assembly assets in a private data ro
 4. **Verify from that state.** Set `[task].start_state_dir = "states/before-gear"` (relative to `steward/rsi/`), run a small round (for example 4–8 episodes, shorter `wall_minutes`), and compare only the counts of the worst stage with the same start state before the change.
 5. **Regression.** Clear `start_state_dir` and run a whole-episode round. Keep the change only if completion did not drop and no new interference with the other kit appeared. Report intermediate-state rounds separately from from-scratch rounds; never pool them.
 
-## Scoring
+### Scoring
 
 The scorer derives everything from the scenario definition, so the same code scores the car and the airplane:
 
@@ -147,7 +181,7 @@ The scorer derives everything from the scenario definition, so the same code sco
 
 Per body hole: **placed** (a hole of the right part within the goal position tolerance, 4 cm, its axis pointing the same way as the body-hole axis within 20°, as the simulator requires before it fastens two holes), **aligned** (also lateral offset ≤ `threshold_mm`), **seated** (also a screw fastens the two holes). An episode is **complete** when every hole is seated (and so also placed and aligned) with an authorized screw and lateral error ≤ `threshold_mm` (20 mm by default), the assembly rests on its own table, the robot holds none of it, no screw of the other kit fastens it, and no part or screw of the other kit is seen moved (> 2 cm or 10°) or held by the robot in the final snapshot or in any World State sample. The strict result at `strict_mm` (6 mm) is always reported too. Episodes without snapshots count as infrastructure failures and are excluded from denominators.
 
-## Running episodes by hand
+### Running episodes by hand
 
 You can also skip `run`: start each episode as described in [Running the toy-assembly evaluation yourself](../docs/assembly-profile.md) ([中文](../docs/assembly-profile.zh.md)) and collect the files `score` needs. In the first shell, from the repository root:
 
@@ -173,11 +207,11 @@ curl -s localhost:7400/wca/scene > "$EP/world_state.json"
 
 Then, still from the repository root and with `STEWARD_RSI_CONFIG` set as above, `python -m steward_rsi score steward/rsi/runs/manual` and `python -m steward_rsi review steward/rsi/runs/manual/score`. Optional extras: `truth_samples.jsonl` (one `{"elapsed_s": ..., "state": <scene>}` per line) enables milestones and interference checks over time; `frames/final-kit.jpg` gives the advisor an image (`/wca/render?camera=overview&format=jpeg`).
 
-## Task texts
+### Task texts
 
 The task texts ship inside the package, in `steward/rsi/src/steward_rsi/tasks/`. `airplane.md` is the repository's [operator notes](../docs/toy-assembly-operator-notes.md) with a one-paragraph task statement for the airplane kit. `car.md` applies the same rules to the car kit (wheel hub to side body hole, the four car screws, no screwdriver action, `finalPose: "as_is"`). The file is sent unchanged as the operator message; the console adds the robot's standard brief.
 
-## Notes
+### Notes
 
 - The runner stops each episode's `steward up` process group with SIGTERM and, after 60 s, SIGKILL. Steward starts the robot's Harness in its own process group and normally stops it on SIGTERM; if `steward up` has to be killed, a Harness process may outlive it. Check `pids.jsonl` and `logs/` after interrupted rounds.
 - The goal's car offsets place the wheels around the body in the plane; the scorer uses them only to assign holes to part assets, not as a success criterion.
@@ -186,13 +220,13 @@ The task texts ship inside the package, in `steward/rsi/src/steward_rsi/tasks/`.
 - Interference with the other kit is judged from the final snapshot and the samples taken every `[run].sample_every_s`; a part picked up and put back between two samples does not appear in them.
 - Each episode's `dsh/robot-1/` is a copy of the robot Harness home, including its credential files. Relative symbolic links that point outside the Harness home are stored as absolute links in the copy.
 
-## Universal RSI extensions (model-agnostic controller, multi-benchmark, verifier gate & SFT export)
+## Benchmarks, paired acceptance checks and SFT export
 
 Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior, `steward_rsi` also supports:
 
 - **Model-agnostic OpenAI-compatible controller (`[controller]`, `proxy`)**: set `[controller].provider = "openai_compat"` with `base_url` and `model` (local 4B/180B `sglang`/`vllm` on NPU/GPU or any OpenAI-compatible API). The Harness already speaks OpenAI Chat Completions through its `llm-pi-ai` provider (`api: openai-completions`), so no protocol translation is involved. For each episode `steward_rsi` starts a recording proxy (`openai_bridge.py`) in front of `base_url` and points the Harness at it: in `toy-assembly` rounds it writes a home-level `cordis.patch.yml` into the episode's Harness copy (requires `[run].isolate_harness = true`); benchmark jobs receive the same rows in the file named by `STEWARD_RSI_MODEL_PATCH`, plus `STEWARD_RSI_BRIDGE_URL`. The upstream key stays in the proxy; the Harness gets a placeholder. With `record_traces = true` the proxy writes `trace.jsonl` with one incremental row per call (only the messages added since the previous call, including thinking text and tool calls). Run it standalone via `python -m steward_rsi proxy --upstream http://127.0.0.1:8396/v1 --model local-4b --print-patch`.
 - **Generic multi-benchmark rounds (`[task].backend = "benchmark"`)**: schedule any `[[benchmark.jobs]]` list across GPU/NPU cards (`STEWARD_BENCH_RENDERER=auto|native|cpu|t2|t3|t4`), score official `eval.json` outputs into unified `score.json` / `funnel.md`, and feed directly into `review`.
-- **Verifier & paired A/B acceptance gate (`gate`)**:
+- **Paired acceptance checks (`gate`)** inspect protected code and same-seed A/B results without invoking the `evolve` Verifier.
   ```sh
   python -m steward_rsi gate --diff-base origin/main --diff-head HEAD \
     --baseline steward/rsi/runs/base --candidate steward/rsi/runs/cand
@@ -205,6 +239,33 @@ Without modifying `steward/dsh/` or changing the default `toy-assembly` behavior
   Exports verified passing episodes (preserving multi-turn `reasoning_content` and `tool_calls`, excluding holdout seeds, deduplicated by digest) to OpenAI SFT JSONL.
 - **World-ICL memory**. RSI loads the bundled V0 cards by default. Set `enabled = false` under `[world_icl]` to disable retrieval, controller guidance and the advisory Ego ledger together. The default `inject_only` mode does not start rehearsal. Use `mode = "full"` for automatic rehearsal after review. The older `learn = true` setting still selects this mode when `mode` is omitted. Dry runs, `round --no-review` and `round --no-rehearse` skip automatic rehearsal.
 - **8-card Ascend NPU templates**: see [`SERVING_NPU.md`](SERVING_NPU.md) and `profiles/npu_8card_{4b,180b_quant,api}.toml`. `check` also probes `npu-smi info` on NPU hosts and flags any configured card reporting `Alarm`.
+
+## Universal evaluation on v2.1
+
+[Universal (#130)](https://github.com/hengliao1972/steward/pull/130) scored **634/1,728 (36.69%)** across validation and test using the SimplerEnv verdict at shutdown (`SuccessWithSimplerSnapshot`). The [episode CSV](universal-v21.csv) includes every planned case once. The [v2.1 manifest](../src/steward/benchmark-splits.v2.1.json) supplies the tasks. This full evaluation used native rendering, SAM3, World-ICL retrieval and DeepSeek Flash with `medium` reasoning for control and `low` for vision. The time limit was 1,800 seconds per episode, or 720 seconds for LIBERO test.
+
+| Benchmark | Split | Selection | [#104](https://github.com/hengliao1972/steward/pull/104) | Universal |
+|---|---|---|---:|---:|
+| MetaWorld | Validation | 9 tasks × variants 10–14 | 16/45 (35.56%) | 29/45 (64.44%) |
+| MetaWorld | Test | 5 tasks × variants 0–9 | 10/50 (20.00%) | 10/50 (20.00%) |
+| RoboTwin | Validation | 8 tasks × keys 10–14 | 22/40 (55.00%) | 29/40 (72.50%) |
+| RoboTwin | Test | 10 tasks × keys 0–4 | 11/50 (22.00%) | 28/50 (56.00%) |
+| LIBERO | Validation | 26 tasks × `init` 0–2, 640×480 | 21/78 (26.92%) | 55/78 (70.51%) |
+| LIBERO | Test | 150 PRO + 200 Plus, `init=0`, 128×128 | 106/350 (30.29%) | 130/350 (37.14%) |
+| RoboCasa | Validation | 53 `pretrain` tasks × seeds 100–104 | — | 31/265 (11.70%) |
+| RoboCasa | Test | 50 `target` tasks × seeds 200–204 | 13/250 (5.20%) | 22/250 (8.80%) |
+| Built-in Steward | Validation | 6 scenes × seeds 100–104 | — | 1/30 (3.33%) |
+| Built-in Steward | Test | 6 scenes × seeds 200–204 | — | 3/30 (10.00%) |
+| SimplerEnv | Test | Last observation, one run per `key` and `idx` pair | — | **296/540 (54.81%)** |
+| SimplerEnv | Test | Step 80 in the same runs | — | 26/540 (4.81%) |
+
+**Scope.** The seven rows with published scores total 199/863 (23.06%) for #104 and 303/863 (35.11%) for Universal. A dash marks an unpublished score. All five original collections together give Universal 338/1,188 (28.45%). RoboCasa’s `pretrain` label identifies the task source. All selections exclude the training split. RoboTwin keys index clean-50 demonstration seeds with unseen instructions. These results cannot be compared with official RoboTwin scores. Differences in initial states and model outputs limit direct comparisons with #104.
+
+**SimplerEnv.** The two rows describe the same 540 episodes at 3 Hz. The last observation gives 145/458 (31.66%) on validation and 489/1,270 (38.50%) on test across all benchmarks. The CSV’s `Success` counts only observed step-80 successes for SimplerEnv. Of the 228 runs that reached step 80, 26/228 (11.40%) succeeded there. The other 312 ended early, leaving their step-80 outcomes unknown. This second measure gives 219/1,270 (17.24%) on test and 364/1,728 (21.06%) overall.
+
+For its six SimplerEnv cases, the [36-case CI check](../ci/README.md) stops on the first official success from step 1 through 80. Neither historical column captures every intermediate step, so the CSV cannot reconstruct the CI result.
+
+**Counting.** `Index` and `Rep` start at zero. `Attempt` starts at one. Only five cases required retries after eight infrastructure failures. Of the 568 rows with `State=agent_done`, 270 had a successful SimplerEnv snapshot. The remaining 298 agent exits, 295 horizon limits and 501 timeouts count as failures, including one Steward timeout with a satisfied goal. In 1,712/1,728 episodes (99.07%), logs confirm a successful online Python call with SAM, plugin installation and all three live callbacks.
 
 ## Steward performance baseline V0
 
@@ -249,7 +310,9 @@ python -m steward_rsi.baseline --bench-root "$STEWARD_BENCH_ROOT" --renderer nat
 
 The validation command checks the split and card library hashes, retrieves guidance from each port's instruction and writes `summary.json` after 18 scored episodes. It uses the native renderer, Universal Ego and DeepSeek Flash with medium controller effort, low vision effort, a 1,048,576-token controller context and a 32,768-token output cap. Startup waits allow 240 seconds each and the agent gets 1,800 seconds. Infrastructure errors stop the run. For a control run, prefix the validation command with `STEWARD_WORLD_ICL=0` and choose another output directory.
 
-For a renderer comparison, append `--renderer native`, `--renderer t2`, `--renderer t3` or `--renderer t4` and use a fresh output directory per run. These options load the adapters from the checkout with the catalog's interpreters and assets. The default `auto` prefers T4 on an assigned Ascend card and warns on CPU recovery. Use `--renderer cpu` to force software rendering. Set `renderer = "t3"` under `[task]` or a benchmark job to pin RSI. See [version history and measurements](../npu/validation/T4-GL8.md). Add `--benchmark robotwin`, `--benchmark libero` or `--benchmark robocasa` for six validation episodes. Training accepts `--renderer` and rejects `--benchmark`. A dry run prints the adapter mode and starts no worker. For T2–T4 execution set `NPU_DEVICE` to one physical card and configure the NPU worker, CANN and operator vendor as described in the [NPU guide](../npu/README.md).
+For T4 and T5, check `eval.json` for `renderer_pipeline` and `renderer_verified`. MuJoCo groups worker replies by camera, resolution, shader, coverage and sampling in `renderer_runtime.camera_profiles`. The counts must cover every render. Cache hits count separately. RoboTwin requires Ascend C captures with shadows disabled. The fixed baseline rejects CPU recovery or missing evidence even when `auto` selected the NPU. An ordinary automatic run can continue with `renderer_verified=false`.
+
+For a renderer comparison, append `--renderer native`, `--renderer t2`, `--renderer t3`, `--renderer t4` or `--renderer t5` and use a fresh output directory per run. These options load the adapters from the checkout with the catalog's interpreters and assets. With an assigned Ascend card, `auto` prefers T5 for the eight supported MuJoCo benchmarks and keeps T4 for RoboTwin. For explicit T5 validation, select `--benchmark libero` or `--benchmark robocasa`. CPU recovery emits a warning. Use `--renderer cpu` to force software rendering. Set `renderer = "t3"` under `[task]` or a benchmark job to pin RSI. See [version history and measurements](../npu/validation/T4-GL8.md). Add `--benchmark robotwin`, `--benchmark libero` or `--benchmark robocasa` for six validation episodes. Training accepts `--renderer` and rejects `--benchmark`. A dry run prints the adapter mode and starts no worker. For T2–T5 execution set `NPU_DEVICE` to one physical card and configure the NPU worker, CANN and operator vendor as described in the [NPU guide](../npu/README.md).
 
 T2 uses unlit textured clay. On RoboTwin the comparison disables shadows and selects raster for Native, the pinned pre-fusion PyTorch shader and transport for T3, or fused Ascend C PBR for T4. For shallow checkouts, export `git cat-file blob 7fda47e98f670c5a66c9ac16325af780fb6c9462 > t3.py` from a full clone, then point `STEWARD_T3_SOURCE` at the file. The adapter verifies its digest. The existing `tex_lit` setting outside this comparison still allows automatic shader selection. On LIBERO and RoboCasa T3 uses the MuJoCo PyTorch sidecar on NPU (`LB_SIDE_PY`), and experimental T4 applies fused shading to T2 visibility. These live comparisons do not load USD.
 

@@ -39,7 +39,7 @@ def _clock():
     return clock
 
 
-def _publish(state, previous=None):
+def _publish(state, previous=None, *, filename="state.json"):
     raw = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(raw) > _STATE_MAX:
         raise ValueError("Oversized research state")
@@ -50,10 +50,23 @@ def _publish(state, previous=None):
     path = Path(tmp.name)
     try:
         path.chmod(0o644)
-        path.replace(OUT / "state.json")
+        path.replace(OUT / filename)
     finally:
         path.unlink(missing_ok=True)
     return raw
+
+
+def _shutdown_phase(phase):
+    # Diagnostic only. Never replace the final state or prevent a cleanup callback.
+    try:
+        _publish(dict(phase=phase), filename="shutdown-phase.json")
+    except OSError:
+        pass
+
+
+def _cleanup(phase, close):
+    _shutdown_phase(phase)
+    close()
 
 
 def _shared(runtime, revision, request, component):
@@ -94,8 +107,10 @@ def _bind(runtime):
     if not revision.is_absolute():
         raise ValueError("Require a pinned absolute revision")
     control = runtime.control()
-    if control.get("engine") != "universal_lite" or runtime.legacy_skills:
-        raise RuntimeError("Expected slim Universal Lite")
+    if control.get("engine") != "universal" or not all(
+        control.get(key) is True for key in ("explicitWaypoints", "runtimePlugins", "perceptionPython")
+    ):
+        raise RuntimeError("Expected Universal with explicit waypoints, plugins and online Python")
     if bool(control.get("pointSegmentation")) != bool(os.getenv("STEWARD_POINT_SAM_PORT")):
         raise RuntimeError("Point service configuration mismatch")
     run, manage = runtime.cells.run, runtime.hooks.manage
@@ -131,16 +146,16 @@ segment = "POST /api/segment"
 
 
 def _runtime(robot, sam):
-    # Same direct Universal Lite branch as steward.cli._start_ego, without the
+    # Same direct Universal branch as steward.cli._start_ego, without the
     # CLI's scene authoring, world and benchmark imports.
-    from steward.ego.universal_lite import UniversalLiteRuntime
+    from steward.ego.universal import UniversalEgoRuntime
     from steward.ego.universal_runtime import DirectRobotLink
 
     body = os.environ["RESEARCH_BODY"]
     link = DirectRobotLink(f"http://127.0.0.1:{robot}")
     identity = link.require_body(body)
     return (
-        UniversalLiteRuntime(link, body=body, identity=identity, out_dir=OUT, segmenter=_segmenter(sam)),
+        UniversalEgoRuntime(link, body=body, identity=identity, out_dir=OUT, segmenter=_segmenter(sam)),
         identity,
     )
 
@@ -149,29 +164,37 @@ def _serve(trace, state):
     # Install both sandbox bindings before any module caches run_code or PluginProcess.
     from research_cells import install_client
 
-    install_client(str(LINKS / "cells"))
+    end_trial = install_client(str(LINKS / "cells"))
     from steward.ego.server import ego_api
 
     with ExitStack() as stack:
 
         def relay(listen, target, kind):
             proxy = Proxy(listen, target, kind).start()
-            stack.callback(proxy.close)
+            stack.callback(_cleanup, kind + "_relay", proxy.close)
             return proxy.port
 
         if os.environ.get("STEWARD_POINT_SAM_PORT"):
             os.environ["STEWARD_POINT_SAM_PORT"] = str(relay(0, LINKS / "point", "point"))
         robot = relay(0, LINKS / "robot", "robot")
         sam = relay(0, LINKS / "sam", "sam")
+        state["startup_phase"] = "identity"
+        _publish(state)
         runtime, identity = _runtime(robot, sam)
-        stack.callback(runtime.stop)
+        stack.callback(_cleanup, "runtime", runtime.stop)
+        state["startup_phase"] = "first_frame"
+        _publish(state)
         runtime.start()
+        state.update(startup_phase="bind", initial_warning=bool(getattr(runtime, "last_error", None)))
+        _publish(state)
         native = _bind(runtime)
+        state["startup_phase"] = "api"
+        _publish(state)
         api = ego_api(runtime, port=0, robot_identity=identity).start()
-        stack.callback(api.stop)
+        stack.callback(_cleanup, "ego_api", api.stop)
         relay(RETURN / "ego", api.port, "ego")
         stack.callback(runtime._stop_event.set)
-        state["ready"] = True
+        state.update(ready=True, startup_phase="ready")
         previous = None
         while not (INPUT / "stop").exists():
             # status() holds the plugin lock during callbacks. A snapshot of the
@@ -185,8 +208,10 @@ def _serve(trace, state):
             previous = _publish(state, previous)
             time.sleep(0.08)
         runtime._stop_event.set()
+        end_trial()
         (OUT / "terminal.json").write_text('{"reason":"stop"}', encoding="utf8")
     # Capture effects through shutdown, including the last motion callback.
+    _shutdown_phase("final_stats")
     state.update(
         ready=False,
         busy=False,
@@ -197,20 +222,19 @@ def _serve(trace, state):
 
 
 def main(trace):
-    state = dict(ready=False, busy=False, hooks={}, native={}, error=None, source_hits={})
+    state = dict(ready=False, busy=False, hooks={}, native={}, error=None, source_hits={}, startup_phase="loading")
     try:
         _publish(state)
         if (INPUT / "stop").exists():
             return 0
-        if os.getenv("STEWARD_LITE_LEGACY_SKILLS") == "1":
-            raise ValueError("Legacy skills are disabled")
-        os.environ["STEWARD_EGO_ENGINE"] = "universal_lite"
+        os.environ["STEWARD_EGO_ENGINE"] = "universal"
         os.environ["STEWARD_SOURCE"] = str(WORK)
         os.environ.pop("STEWARD_SAM_LOCAL_URL", None)
         _serve(trace, state)
         if hasattr(trace, "coverage"):
             state["source_lines"] = trace.coverage()
         _publish(state)
+        _shutdown_phase("published")
         return 0
     except Exception as exc:
         # An invalid/oversized telemetry field must not prevent a bounded error state.

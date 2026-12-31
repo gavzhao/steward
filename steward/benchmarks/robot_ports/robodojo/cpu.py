@@ -6,18 +6,13 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dojo_contact import GRASP_TASKS, USD_AVAILABLE, arm_inertias, finger_pads, pad_contacts
+from dojo_tasks import PALETTE
 from steward.ego.lite_port_motion import pose, rigid
 
 
 def vector(values):
     return " ".join(map(str, values))
-
-
-PALETTE = {
-    1: ("blue", ".12 .24 .92 1"), 2: ("green", ".08 .68 .16 1"),
-    3: ("red", ".88 .09 .08 1"), 7: ("yellow", ".99 .90 .08 1"),
-    8: ("orange", "1 .42 .03 1"), 9: ("cyan", ".06 .90 .96 1"),
-}
 
 
 def scene(profile, assets, layout, ordered, task=None):
@@ -28,10 +23,22 @@ def scene(profile, assets, layout, ordered, task=None):
     meshes = ET.SubElement(root, "asset")
     world = ET.SubElement(root, "worldbody")
     actuators = ET.SubElement(root, "actuator")
+    tabletop = None
     if "Dynamic" not in layout:
         table = layout["Table"]
-        ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
-                      pos=vector(table["default_pos"]), quat=vector(table["default_ori"]), rgba=".55 .42 .29 1")
+        tabletop = ET.SubElement(world, "geom", type="box", size=vector(np.array(table["scale"]) / 2),
+                                 pos=vector(table["default_pos"]), quat=vector(table["default_ori"]),
+                                 rgba=".55 .42 .29 1")
+    if "Dynamic" in layout or (task in GRASP_TASKS and "Ground" in layout):
+        ground = layout["Ground"]
+        center = np.array(ground["default_pos"], dtype=float)
+        # The Z-up USD floor scales its translation along with the cube.
+        half = .5 * ground["thickness"]
+        center[2] = half * (1 + center[2] - half)
+        ET.SubElement(world, "geom", name="ground", type="plane", pos=vector(center), size="4 4 .1",
+                      rgba=".55 .42 .29 1")
+    robot = assets / "Robots/x5/ARX.usd"
+    inertias = arm_inertias(robot) if task in GRASP_TASKS and USD_AVAILABLE and robot.is_file() else {}
     bodies = {None: world}
     arm = profile["arms"][0]
     for link in profile["links"]:
@@ -40,11 +47,14 @@ def scene(profile, assets, layout, ordered, task=None):
         body = ET.SubElement(bodies[link["parent"]], "body", name=name, pos=vector(origin["p"]),
                              quat=vector(origin["q"]), gravcomp="1")
         bodies[name] = body
+        if name[2:] in inertias:
+            ET.SubElement(body, "inertial", **inertias[name[2:]])
         for j in link["joints"]:
             key = j["name"]
             finger = j["type"] == "prismatic"
             ET.SubElement(body, "joint", name=key, type="slide" if finger else "hinge",
-                          axis=vector(j["axis"]), range=vector(arm["limits"][key]), armature="0.01")
+                          axis=vector(j["axis"]), range=vector(arm["limits"][key]),
+                          armature="0" if finger and inertias else "0.01")
             ET.SubElement(actuators, "position", name=key, joint=key, kp="2300" if finger else "4400",
                           kv="100" if finger else "40", forcerange="-100 100")
         if name == "footprint" or "camera" in name:
@@ -56,6 +66,8 @@ def scene(profile, assets, layout, ordered, task=None):
         # Motors use a convex contact hull. Neither textures nor USD contact materials are reproduced.
         ET.SubElement(body, "geom", type="mesh", mesh=stem, friction="1 .005 .0001",
                       rgba=".18 .22 .26 1" if stem in ("link7","link8") else ".76 .79 .81 1")
+        if task in GRASP_TASKS and stem in ("link7", "link8"):
+            finger_pads(body[-1], pouring=task == "pour_balls_into_vase")
     contact = ET.SubElement(root, "contact")
     for side in "LR":
         # A fixed pedestal overlaps its own rotating hub by 2 mm at the bearing.
@@ -64,8 +76,20 @@ def scene(profile, assets, layout, ordered, task=None):
         ET.SubElement(bodies[tcp["link"]], "site", name=side, pos=vector(tcp["p"]), size=".001")
     if task:
         from dojo_geometry import populate
-        settings = populate(world, assets, layout, task)
-        return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode")), settings
+        settings = populate(world, assets, layout, task, meshes)
+        if task in GRASP_TASKS:
+            pad_contacts(contact, world, settings[0], tabletop)
+        model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+        if task in GRASP_TASKS:
+            # MuJoCo derives the center and principal moments from collision volumes.
+            # Rescale both mass and moments to the layout's material density.
+            for name, item in settings[0].items():
+                body = model.body(name)
+                if body.dofnum[0] == 6 and not item.clutter:
+                    body.inertia[:] *= item.mass/body.mass[0]
+                    body.mass[:] = item.mass
+            mj.mj_setConst(model, mj.MjData(model))
+        return model, settings
     kind = "cube" if ordered else "block"
     if set(layout["Rigid"]) != {kind}:
         raise ValueError("Expected an uncluttered three-block layout")
@@ -127,9 +151,9 @@ class Cpu:
     success = False
     steps = 0
 
-    def __init__(self, profile, assets, task, layout):
+    def __init__(self, profile, assets, task, layout, *, defer_conveyor=False):
         self.ordered = task == "stack_blocks_by_language"
-        from dojo_tasks import CONFIGS
+        from dojo_tasks import CONFIGS, language_stack
         if task not in CONFIGS:
             raise ValueError(f"Unknown CPU task {task}")
         saved = json.loads(layout.read_bytes())
@@ -140,11 +164,16 @@ class Cpu:
             from dojo_goal import Goal
             base = task.removesuffix("_random")
             self.model, (items, self.limit, self.instruction) = scene(profile, assets, saved, False, base)
-            self.goal = Goal(base, items)
+            orders = None
+            if base == "imitate_sorting_sequence":
+                from dojo_tasks import sorting_order
+                seed, index = layout.parent.name, layout.stem.rsplit("_", 1)[-1]
+                path = assets / "Traj/RoboDojo" / base / seed / f"{index}.pkl"
+                if path.is_file():
+                    orders = sorting_order(path)
+            self.goal = Goal(base, items, orders=orders, table=saved.get("Table"))
         if self.ordered:
-            self.limit = 400
-            self.instruction = ("Stack the blocks from bottom to top in this order, " + ", ".join(colors)
-                                + ". Release the stack and return both arms to their initial poses.")
+            self.limit, self.instruction = language_stack(colors)
         self.data = mj.MjData(self.model)
         self.arm = profile["arms"][0]
         self.scale = profile["gripper"]["scale"]
@@ -152,6 +181,10 @@ class Cpu:
         for name, value in self.arm["home"].items():
             self.data.joint(name).qpos[0] = self.data.actuator(name).ctrl[0] = value
         mj.mj_forward(self.model, self.data)
+        if not defer_conveyor and self.goal and "conveyor" in self.goal.items:
+            from dojo_conveyor import settle
+            settle(self.model, self.data, self.goal.belt_speed, lambda: mj.mj_step(self.model, self.data))
+            self.goal.record_heights(self.data)
         self.home = {s: self.flange(s) for s in "LR"}
 
     def flange(self, side):
@@ -175,6 +208,12 @@ class Cpu:
     def capture(self, name, spec):
         return render(self.model, self.data, spec, self.camera(name))
 
+    def physics_tick(self):
+        mj.mj_step(self.model, self.data)
+
+    def refresh(self):
+        mj.mj_forward(self.model, self.data)
+
     def step(self, action):
         target = self.data.ctrl.copy()
         for side, tag in zip("LR", ("left","right")):
@@ -184,15 +223,24 @@ class Cpu:
             for key in ("joint7", "joint8"):
                 target[self.model.actuator(side + "_" + key).id] = value
         start = self.data.qpos[:len(target)].copy()
-        # 25 Hz actions, 250 Hz physics. Interpolate for eight ticks, then hold for two.
+        # The X5 grasp controller starts both slides at the last limited command.
+        fingers = (6, 14) if self.goal and self.goal.task in GRASP_TASKS else ()
+        travel = .2 * (self.scale[1] - self.scale[0])
+        for offset in fingers:
+            start[offset:offset+2] = self.data.ctrl[offset]
+        intervals = 9 if fingers else 8
         for tick in range(1, 11):
-            self.data.ctrl[:] = start + (target - start) * min(1, tick / 8)
+            self.data.ctrl[:] = start + (target - start) * min(1, tick / intervals)
+            for offset in fingers:
+                measured = self.data.qpos[offset]
+                request = self.data.ctrl[offset]
+                self.data.ctrl[offset:offset+2] = max(measured-travel, min(measured+travel, request))
             if self.goal:
                 self.goal.drive(self)
-            mj.mj_step(self.model, self.data)
+            self.physics_tick()
             if self.goal:
                 self.goal.observe(self)
-        mj.mj_forward(self.model, self.data)
+        self.refresh()
         self.steps += 1
         if self.goal:
             if not np.isfinite(self.data.qpos).all() or abs(self.data.time - self.steps*.04) > .001:

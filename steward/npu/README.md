@@ -2,14 +2,10 @@
 
 English | [中文](README.zh.md)
 
-This package provides optional Ascend rendering and perception backends. Benchmark launchers select T4 on supported ports with an assigned NPU. Importing `steward_npu` alone does not enable rendering. See the validation directory for the earlier toy assembly measurements. Model weights are distributed separately.
+This package provides optional Ascend rendering and perception backends. With an assigned NPU, benchmark launchers select T5 on eight MuJoCo ports and T4 on RoboTwin and World. Importing `steward_npu` alone does not enable rendering. See the validation directory for the earlier toy assembly measurements. Model weights are distributed separately.
 
 ## Components
 
-- `renderer/kernels.py`: analytic box/cylinder intersections, tiled candidate culling,
-  RGB shading, depth, object IDs and cubemap sampling.
-- `renderer/dynamic_renderer.py`: opt-in MuJoCo adapter and private worker lifecycle.
-- `renderer/render_worker.py`: NPU tensor execution in a separate Python process.
 - `perception/sam3_api_srv.py`: configurable SAM 3 text-prompt image API, CUDA or NPU.
 - `perception/graph_accel.py` and `decoder_meta.py`: optional NPU graph replay and
   host metadata caching. Optimizations are explicitly enabled with flags.
@@ -44,30 +40,6 @@ needs MuJoCo and the original Steward dependencies. The two may be separate.
 Load your CANN environment and required shared-library paths in your shell before
 starting. No server address, username, checkpoint directory or conda path is embedded
 in the Python implementation.
-
-## Enable rendering
-
-```sh
-export STEWARD_ASSEMBLY_PROFILE=toy
-export NPU_DEVICE=0
-# Optional when the simulation and NPU environments are different:
-export STEWARD_NPU_PYTHON=/path/to/npu/environment/bin/python
-python -m steward_npu --help
-# Replace --help with the same arguments used with python -m steward.cli.
-```
-
-This wrapper selects `STEWARD_RENDER_BACKEND=npu_dynamic` and defaults
-`STEWARD_NPU_MATCH_A800_DEPTH=1`. Ordinary `python -m steward.cli` retains the original
-backend. `NPU_DEVICE` selects one physical card before the child imports torch_npu;
-the child uses logical device 0. Each simulation process owns one worker, shared by
-its camera instances. Calls within a process are serialized; episode concurrency
-uses separate processes. Do not share an adapter across a process fork.
-
-Optional worker settings: `STEWARD_NPU_RENDER_TILE=512`,
-`STEWARD_NPU_RENDER_THREADS=4`, `STEWARD_NPU_RENDER_MEMORY_FRACTION=0.25`.
-The memory fraction is an allocator cap, not measured total device use or a scheduler
-reservation. The optional `STEWARD_OPERATOR_RECORD_DIR` retains the existing timing
-log convention (a JSONL file in its parent directory).
 
 ## Start perception
 
@@ -134,7 +106,7 @@ progress.
 
 ## T4 selection and evaluation
 
-Supported benchmark and RSI launchers prefer T4 with an assigned Ascend card. MuJoCo uses Gouraud shading and GL8 coverage by default. When viewport rounding brings a pixel into a triangle, Gouraud shading normalizes the interpolation weights to keep texture samples on the edge. Rebuild the operators, including `SapienBatchPbrShade`, before use. Set `STEWARD_MUJOCO_COVERAGE=legacy` for the previous projection. See [version history, recovery and measurements](validation/T4-GL8.md).
+Supported benchmark and RSI launchers prefer T5 on the eight MuJoCo benchmarks with an assigned Ascend card. MuJoCo uses Gouraud shading and GL8 coverage by default. When viewport rounding brings a pixel into a triangle, Gouraud shading normalizes the interpolation weights to keep texture samples on the edge. Rebuild the operators, including `SapienBatchPbrShade`, before use. Set `STEWARD_MUJOCO_COVERAGE=legacy` for the previous projection. See [version history, recovery and measurements](validation/T4-GL8.md).
 
 ## T2 texture renderer (`npu_tex`)
 
@@ -216,6 +188,4 @@ Each timed sample covers all cameras at one fixed pose, including device synchro
 PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
-`tests/compare_renderer.py` accepts an external original adapter directory and scene
-snapshot directory, and checks RGB/depth/IDs plus the measured resolved-depth pass.
 Hardware validation results and their scope are recorded in `validation/README.md`.

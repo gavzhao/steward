@@ -1,9 +1,13 @@
-"""Run a Bridge, Universal Plus or Lite episode with independent port scoring."""
+"""Run a Bridge or Universal episode with independent port scoring."""
 
 from port96 import ROOT, SRC, read, save, start, stop, ready, fingerprint, npu_records
+from telemetry import motion_stats
+from evidence96 import completion_flags, instruction_hash
+from steward_rsi.evolution import memory_context, memory_spec
 from steward_rsi.bench_driver import _classify_port_end, INFRA_END_REASONS
 import os, sys, threading, subprocess, json, time, shutil, socket, hashlib, traceback, re, collections
 from http.server import ThreadingHTTPServer
+from contextlib import nullcontext
 from pathlib import Path
 import argparse
 
@@ -13,23 +17,20 @@ from steward.ego import lite_port_motion, plus_bench_hooks
 import lite_policy
 
 T = 1800
-PROMPTS = {"bridge": "hooks", "universal_plus": "universal", "universal_lite": "lite"}
+PROMPTS = lite_policy.PROMPTS
 
 
 def engine_name():
-    engine = os.environ.get("STEWARD_EGO_ENGINE", "bridge").strip().lower()
-    if os.getenv("RSI_NATIVE_CORE") == "1" and engine != "universal_lite":
-        raise ValueError("Native RSI must use a pinned explicit Lite revision")
-    if engine not in PROMPTS:
-        raise ValueError(f"Choose one of {', '.join(PROMPTS)}")
-    if engine != "bridge" and (os.getenv("RSI_REV") or os.getenv("RSI_CASE")):
-        if (engine != "universal_lite" or os.getenv("RSI_LITE_BIDIRECTIONAL") != "1"
-                or os.getenv("STEWARD_LITE_LEGACY_SKILLS") == "1"):
-            raise ValueError("RSI requires Bridge or the explicit, opt-in slim Lite engine")
+    engine = lite_policy.experiment_engine()
+    if os.getenv("RSI_NATIVE_CORE") == "1" and engine != "universal":
+        raise ValueError("Native RSI must use a pinned Universal revision")
+    if (engine == "universal" and (os.getenv("RSI_REV") or os.getenv("RSI_CASE"))
+            and os.getenv("RSI_LITE_BIDIRECTIONAL") != "1"):
+        raise ValueError("RSI requires Bridge or Universal with RSI_LITE_BIDIRECTIONAL=1")
     return engine
 
 
-def policy():
+def policy(benchmark=None):
     kernel = {
         f"src/steward/ego/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (Path(lite_port_motion.__file__), Path(plus_bench_hooks.__file__))
@@ -38,8 +39,6 @@ def policy():
         if os.getenv("RSI_NATIVE_CORE") == "1":
             raise ValueError("Native RSI trials require a pinned revision")
         info = dict(revision="standalone", engine=engine_name(), policySha256=None, sources=kernel)
-        if info["engine"] == "universal_lite":
-            info["legacySkills"] = os.getenv("STEWARD_LITE_LEGACY_SKILLS") == "1"
         return "", info
     revision = Path(os.environ["RSI_REV"]).resolve(strict=True)
     files = {"guidance.txt": (revision / "guidance.txt").read_bytes()}
@@ -79,11 +78,18 @@ def policy():
             "train_v2.json",
         )
     }
+    memory = memory_spec()
+    if memory != "off":
+        if not benchmark:
+            raise ValueError("World-ICL needs an episode benchmark")
+        kernel["world_icl"] = memory
     info = dict(revision=revision.name, policySha256=fingerprint(hashes), files=hashes, sources=sources | kernel)
+    if memory != "off":
+        info["benchmark"] = benchmark
     if research:
         info["researchMode"] = True
-    if engine_name() == "universal_lite":
-        info.update(engine="universal_lite", legacySkills=False, bidirectional=True)
+    if engine_name() == "universal":
+        info.update(engine="universal", bidirectional=True)
         if native:
             info["nativeCore"] = True
             info["sources"]["core96.py"] = hashlib.sha256((ROOT / "core96.py").read_bytes()).hexdigest()
@@ -91,11 +97,16 @@ def policy():
                 rel = f"src/steward/ego/{name}.py"
                 info["sources"][rel] = hashlib.sha256((SRC / rel).read_bytes()).hexdigest()
         for root, names in (
-            (ROOT, ("lite/prompt.txt","lite_policy.py","dsh/lite_tools.js","hooks/bridge.py")),
-            (SRC, ("src/steward/ego/universal_lite.py","src/steward/ego/universal_plus.py",
+            (ROOT, ("universal/prompt.txt", "lite_policy.py", "hooks/geometry_helpers.py")),
+            (SRC, ("src/steward/ego/universal.py","src/steward/ego/universal_programs.py",
                    "src/steward/ego/lite_motion.py","src/steward/ego/universal_hooks.py",
+                   "src/steward/ego/lite_execution.py","src/steward/ego/lite_execution_policy.py",
                    "src/steward/ego/point_location.py","src/steward/ego/server.py",
-                   "src/steward/ego/perception_python.py","dsh/packages/dsh-tool-ego/lib/index.js")),
+                   "src/steward/ego/perception_python.py", "src/steward/ego/universal_runtime.py",
+                   "src/steward/ego/rsi_carry.py", "src/steward/ego/rsi_jaw.py",
+                   "src/steward/ego/rsi_plane.py", "src/steward/ego/rsi_selection.py",
+                   "src/steward/ego/rsi_slide.py", "src/steward/ego/rsi_workspace.py",
+                   "dsh/packages/dsh-tool-ego/lib/index.js", "dsh/packages/dsh-tool-ego/lib/universal.js")),
         ):
             for name in names:
                 info["sources"][name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
@@ -103,15 +114,21 @@ def policy():
     return files["guidance.txt"].decode("utf8"), info
 
 
-def rows(f):
+def rows(f, issues=None):
     if not f.exists():
+        if issues is not None:
+            issues.add(f.name)
         return []
     out = []
-    for l in f.read_text(errors="replace").splitlines():
+    raw = f.read_text(encoding="utf8", errors="replace")
+    if issues is not None and raw and not raw.endswith("\n"):
+        issues.add(f.name)
+    for l in raw.splitlines():
         try:
             out.append(json.loads(l))
         except ValueError:
-            pass
+            if issues is not None:
+                issues.add(f.name)
     return out
 
 
@@ -130,7 +147,7 @@ def profile(d, gate):
     bundles = [
         "@deepseek-ai/dsh-base",
         "@deepseek-ai/dsh-headless",
-        "@steward/dsh-bundle-ego",
+        "@steward/dsh-bundle-doro",
         "@steward/dsh-bundle-rgbd-video-gen",
         "@steward/dsh-bundle-novelanything",
     ]
@@ -179,33 +196,49 @@ def native_rules(version):
 
 def bind_lite_revision(runtime):
     """Use the same AST-selected, sandbox-executed helpers as Bridge, including source reuse."""
-    if not runtime.control().get("pointSegmentation"):
-        raise RuntimeError("Lite RSI requires configured optional ego_locate")
+    if bool(runtime.control().get("pointSegmentation")) != bool(os.getenv("STEWARD_POINT_SAM_PORT")):
+        raise RuntimeError("Point service configuration mismatch")
     run, manage = runtime.cells.run, runtime.hooks.manage
     runtime.cells.run = lambda req: run(Bridge.with_shared(runtime, req, "helpers.py"))
     runtime.hooks.manage = lambda req: manage(Bridge.with_shared(runtime, req, "guards.py"))
 
 
-def launch_agent(d, gate, instruction, guidance, version):
-    profile(d, gate)
+def explorer_launch(instruction, guidance, version, *, record=None):
+    """Resolve both the launch text and tool declarations from the same pinned snapshot."""
     engine = engine_name()
-    filename = "legacy.txt" if engine == "universal_lite" and version["legacySkills"] else "prompt.txt"
-    prompt = (
-        "操作员任务："
-        + instruction
-        + "\n请在模拟器中实际完成该任务。正式计时 1800 秒，步数上限以 ego_state 和 trialClock 为准。"
-        "你只能使用公开的 Ego 工具。根据自己的传感器观测决定每个动作，不允许查询仿真器内部状态、源码文件或评分信息。"
-        "每次运行图像算法都需要用 result 返回对决策有用的数值、坐标和诊断。请使用当前传感器标定。"
-        "不可把规划可行或技能执行完毕当成任务成功。直到有充分证据为止，继续观测、验证和改进。"
-        "不要直接放弃，不要无限重试无效动作。最终答复第一行单独写 TASK_COMPLETE 或 TASK_UNCONFIRMED，再概述可见证据。\n"
-        + (ROOT / PROMPTS[engine] / filename).read_text(encoding="utf8")
-        + "\n"
-    )
-    if version.get("bidirectional"):
-        prompt = lite_policy.compose(prompt, guidance)
-    else:
-        prompt += guidance
-    (d / "task.txt").write_text(prompt, encoding="utf8")
+    template = (ROOT / PROMPTS[engine] / "prompt.txt").read_text(encoding="utf8")
+    tools = None
+    if version.get("researchMode"):
+        from research_policy import EXPLORER_PROMPT, TOOL_CONFIG, decode
+        from research_tool_schema import validate_tools
+        raw = (Path(os.environ["RSI_REV"]) / "robot.json").read_bytes()
+        if (engine != "universal" or not version.get("bidirectional")
+                or hashlib.sha256(raw).hexdigest() != version["files"]["robot.json"]
+                or hashlib.sha256(guidance.encode()).hexdigest() != version["files"]["guidance.txt"]):
+            raise ValueError("Changed robot declaration or Explorer guidance")
+        changes = decode(raw.decode())
+        template = changes.get(EXPLORER_PROMPT, template)
+        if TOOL_CONFIG in changes:
+            tools = validate_tools(changes[TOOL_CONFIG])
+    def render(text):
+        return lite_policy.render(text, template, guidance, bidirectional=version.get("bidirectional"))
+    prompt = render(instruction)
+    if pinned := version.get("sources", {}).get("world_icl"):
+        overlay, evidence = memory_context(version["benchmark"], instruction, pinned)
+        if record is not None:
+            record.update(evidence)
+        if overlay:
+            prompt += "\n\n" + overlay
+    return prompt, hashlib.sha256(render("<operator task>").encode()).hexdigest(), tools
+
+
+def launch_agent(d, gate, instruction, guidance, version):
+    evidence = {}
+    prompt, template_hash, tools = explorer_launch(instruction, guidance, version, record=evidence)
+    if evidence:
+        save(d / "world-icl.json", evidence)
+    profile(d, gate)
+    (d / "task.txt").write_bytes(prompt.encode())
     env = {
         k: v
         for k, v in os.environ.items()
@@ -219,7 +252,6 @@ def launch_agent(d, gate, instruction, guidance, version):
             "TMPDIR",
             "SSL_CERT_FILE",
             "NODE_EXTRA_CA_CERTS",
-            "STEWARD_LITE_LEGACY_SKILLS",
             "DEEPSEEK_BASE_URL",
             "STEWARD_ASSEMBLY_PROFILE",
             "STEWARD_RUNTIME_PLUGINS",
@@ -231,15 +263,8 @@ def launch_agent(d, gate, instruction, guidance, version):
         )
     }
     env["STEWARD_EGO_ENGINE"] = engine_name()
-    if version.get("researchMode"):
-        from research_policy import TOOL_CONFIG, decode
-        from research_tool_schema import validate_tools
-        raw = (Path(os.environ["RSI_REV"])/"robot.json").read_bytes()
-        if hashlib.sha256(raw).hexdigest() != version["files"]["robot.json"]:
-            raise ValueError("Changed robot declaration")
-        changes = decode(raw.decode())
-        if TOOL_CONFIG in changes:
-            env["STEWARD_RESEARCH_TOOLS_JSON"] = json.dumps(validate_tools(changes[TOOL_CONFIG]))
+    if tools is not None:
+        env["STEWARD_RESEARCH_TOOLS_JSON"] = json.dumps(tools)
     if version.get("nativeCore"):
         env["RSI_NATIVE_CORE"] = "1"
     env.update(DSH_HOME=str(d / "dsh-home"), DEEPSEEK_API_KEY=credential())
@@ -253,6 +278,7 @@ def launch_agent(d, gate, instruction, guidance, version):
             effort="low",
             fresh_session=True,
             prompt=hashlib.sha256(prompt.encode()).hexdigest(),
+            templateSha256=template_hash,
             **version,
         ),
     )
@@ -315,13 +341,19 @@ def precheck(d, port, device, group):
         raise ValueError("No NPU precheck evidence")
 
 
-def evidence(d, events, status, score, valid):
-    calls = [e for e in events if e["type"] == "tool_call"]
-    finals = [e for e in events if e["type"] == "final"]
-    final = "".join(str(e.get("text") or "") for e in finals).strip()
-    mark = final.splitlines()[0].strip() if final else ""
-    claim = {"TASK_COMPLETE": True, "TASK_UNCONFIRMED": False}.get(mark)
-    early = valid and status == "agent_done" and score is False
+def motion_evidence(d, engine):
+    issues = set()
+    stats = motion_stats(d, issues, {"engine": engine})
+    stats["partial_log"] = bool(issues)
+    return stats
+
+
+def evidence(d, events, status, score, valid, *, engine="bridge", issues=None):
+    issues = set() if issues is None else issues
+    details = motion_evidence(d, engine)
+    details.update(completion_flags(events, status, score, valid, issues))
+    details["partial_log"] |= bool(issues)
+    # DSH can reject the input before emitting a tool event on any engine.
     errors = [e for e in events if e["type"] == "error"]
     invalid_json = any("tool input is invalid json" in json.dumps(e).lower() for e in errors)
     if status == "dsh_crash" and (d / "actor.stderr").is_file():
@@ -329,21 +361,12 @@ def evidence(d, events, status, score, valid):
             invalid_json = invalid_json or any(
                 b"tool input is invalid json" in line.lower() for line in stream
             )
-    actions = rows(d / "actions.jsonl")
-    jobs = rows(d / "jobs.jsonl")
-    plans = [r["receipt"] for r in rows(d / "plans.jsonl") if "receipt" in r]
-    by_id = {r["id"]: r for r in plans}
-    started = {r["execution"]["job"] for r in actions if r["execution"].get("stage") == "before_command"}
-    program_jobs = sum(
-        j["job"]["id"] in started and "program_id" in by_id.get(j["job"]["receipt"], {}).get("params", {})
-        for j in jobs
-    )
+    if engine != "bridge":
+        return dict(details, invalid_tool_json=invalid_json)
+    calls = [e for e in events if e["type"] == "tool_call"]
     faults = collections.Counter(r.get("event") for r in rows(d / "hooks.jsonl"))
     extra = dict(
-        agent_done_without_success=early,
-        completion_claimed=claim,
-        false_completion=early and claim is True,
-        final_present=bool(final),
+        **details,
         tool_counts=collections.Counter(e["tool"] for e in calls if e.get("tool")),
         actor_errors=len(errors),
         invalid_tool_json=invalid_json,
@@ -352,16 +375,8 @@ def evidence(d, events, status, score, valid):
         ),
         hook_faults=faults["runtime_fault"],
         hook_validation_errors=faults["validation_failed"],
-        predictions=len(plans),
-        rejections=sum(not r["feasible"] for r in plans),
-        program_predictions=sum("program_id" in r["params"] for r in plans),
-        program_jobs=program_jobs,
-        executed_jobs=len(started),
-        commands=sum(r["execution"].get("stage") == "before_command" for r in actions),
-        jobs=len(jobs),
-        job_states=collections.Counter(j["job"]["state"] for j in jobs),
     )
-    save(d / "outcome-evidence.json", dict(extra, final_text=final[:4000]))
+    save(d / "outcome-evidence.json", extra)
     return extra
 
 
@@ -388,10 +403,11 @@ def episode(g, i, device, p, tag):
     isolated = None
     isolated_state = {}
     selector = {}
+    instruction = None
     pre = 0
     path = d / "port/eval.json"
     try:
-        guidance, version = policy()
+        guidance, version = policy(g)
         save(d / "policy.json", version)
         shutil.copyfile(sam / "services.toml", d / "services.toml")
         from rsi_worker import port_pair
@@ -464,7 +480,10 @@ def episode(g, i, device, p, tag):
             d / "service-start.json",
             dict(wall=time.time(), prior=len(rows(sam / "requests.jsonl")), npu_precheck=pre),
         )
-        actor, reader, now = launch_agent(d, p + 1, instruction, guidance, version)
+        # Check liveness after launch_agent returns, before the first Ego action is relayed.
+        launch = isolated.explorer.launching(lambda: actor.poll() is None) if isolated is not None else nullcontext()
+        with launch:
+            actor, reader, now = launch_agent(d, p + 1, instruction, guidance, version)
         print("deepseek launched", actor.pid, now, flush=True)
         last = None
         while True:
@@ -492,51 +511,60 @@ def episode(g, i, device, p, tag):
                 break
             time.sleep(0.12)
     except Exception as ex:
+        if isolated is not None:
+            isolated.finish()
         err = type(ex).__name__ + ": " + str(ex)[:320]
         traceback.print_exc()
         status = "runtime_error" if now else "startup_error"
     finally:
         end = time.time()
-        save(d / "terminal.json", dict(reason=status, wall=end, error=err))
-        if b is not None and isolated is None:
-            (b.stop if bridge else b._stop_event).set()
-        stop(actor)
-        if reader:
-            reader.join(3)
+        if isolated is not None:
+            isolated.finish()
         try:
-            if isolated is not None:
-                b = None
-                try:
-                    isolated_state = isolated.close()
-                    hookstats = isolated_state["hooks"]
-                except Exception as ex:
-                    err = err or str(ex)[:320]
-                    traceback.print_exc()
-            if app:
-                if bridge:
-                    app.shutdown()
-                    app.server_close()
-                else:
-                    app.stop()
-            if b is not None:
-                if bridge and b.busy():
-                    b.worker.join(30)
-                if not bridge and b._worker_thread:
-                    b._worker_thread.join(12)
-                hookstats = b.hooks.status().get("stats", {})
-                if bridge:
-                    b.hooks.close()
-                else:
-                    b.stop()
-                    save(
-                        d / "last.json",
-                        dict(
-                            objects=len(b.objects), seg=b.segmentation, corrections=b.corrections.snapshot()
-                        ),
-                    )
+            try:
+                save(d / "terminal.json", dict(reason=status, wall=end, error=err))
+            finally:
+                if b is not None and isolated is None:
+                    (b.stop if bridge else b._stop_event).set()
+                stop(actor)
+                if reader:
+                    reader.join(3)
         finally:
-            stop(sim)
+            try:
+                if isolated is not None:
+                    b = None
+                    try:
+                        isolated_state = isolated.close()
+                        hookstats = isolated_state["hooks"]
+                    except Exception as ex:
+                        err = err or str(ex)[:320]
+                        traceback.print_exc()
+                if app:
+                    if bridge:
+                        app.shutdown()
+                        app.server_close()
+                    else:
+                        app.stop()
+                if b is not None:
+                    if bridge and b.busy():
+                        b.worker.join(30)
+                    if not bridge and b._worker_thread:
+                        b._worker_thread.join(12)
+                    hookstats = b.hooks.status().get("stats", {})
+                    if bridge:
+                        b.hooks.close()
+                    else:
+                        b.stop()
+                        save(
+                            d / "last.json",
+                            dict(
+                                objects=len(b.objects), seg=b.segmentation, corrections=b.corrections.snapshot()
+                            ),
+                        )
+            finally:
+                stop(sim)
     last_ev = {}
+    launch_receipt = {}
     nf = 0
     if now is not None:
         try:
@@ -544,13 +572,26 @@ def episode(g, i, device, p, tag):
             nf = len(npu_records(d, device, g)) - pre
             if nf <= 0:
                 raise ValueError("No post-precheck NPU evidence")
-            if policy()[1] != version:
+            if policy(g)[1] != version:
                 raise ValueError("Policy or source changed during run")
+            if version.get("researchMode") or version.get("sources", {}).get("world_icl"):
+                startup = read(d / "start.json")
+                memory_record = {}
+                text, template_hash, _ = explorer_launch(instruction, guidance, version, record=memory_record)
+                if memory_record and read(d / "world-icl.json") != memory_record:
+                    raise ValueError("World-ICL retrieval changed after launch")
+                digest = hashlib.sha256(text.encode()).hexdigest()
+                if ((d / "task.txt").read_bytes() != text.encode() or startup.get("prompt") != digest
+                        or startup.get("templateSha256") != template_hash
+                        or startup.get("policySha256") != version["policySha256"]):
+                    raise ValueError("Explorer startup instructions do not match the pinned policy")
+                launch_receipt.update(promptSha256=digest, templateSha256=template_hash)
             if type(last_ev.get("success")) is not bool or last_ev.get("infra_error"):
                 raise ValueError("Invalid final port score")
         except (OSError, ValueError, TypeError) as exc:
             err = err or str(exc)[:320]
-    events = rows(d / "actor.jsonl")
+    actor_issues = set()
+    events = rows(d / "actor.jsonl", actor_issues)
     calls = [e for e in events if e["type"] == "tool_call"]
     cells = rows(d / "cells.jsonl")
     sams = sum(bool(c.get("sam") and c.get("ok")) for c in cells)
@@ -558,15 +599,7 @@ def episode(g, i, device, p, tag):
     if valid and last_ev.get("success") is True:
         status = "success"
     compliant = sams > 0 and all(hookstats.get(h, 0) > 0 for h in ("on_estimate", "on_plan", "on_motion"))
-    if bridge:
-        details = evidence(d, events, status, last_ev.get("success"), valid)
-    else:
-        details = dict(
-            invalid_tool_json=False,
-            false_completion=False,
-            agent_done_without_success=valid and status == "agent_done" and not last_ev.get("success"),
-            jobs=sum(r.get("event") in ("job", "atomic") for r in rows(d / "native_hooks.jsonl")),
-        )
+    details = evidence(d, events, status, last_ev.get("success"), valid, engine=engine, issues=actor_issues)
     if not valid:
         category = "invalid_tool_json" if details["invalid_tool_json"] and status == "dsh_crash" else status
         if status in ("agent_done", "success", "horizon_done", "timeout"):
@@ -580,10 +613,12 @@ def episode(g, i, device, p, tag):
     else:
         category = status
     report = dict(
+        **launch_receipt,
         group=g,
         index=i,
         engine=engine,
         task=selector.get("task"),
+        instructionSha256=instruction_hash(instruction) if isinstance(instruction, str) else None,
         device=device,
         host=socket.gethostname(),
         reason=status,
@@ -605,6 +640,7 @@ def episode(g, i, device, p, tag):
         actual_seed=last_ev.get("seed"),
         npu_frames=nf,
         hooks=hookstats,
+        world_icl=version.get("sources", {}).get("world_icl"),
         policySha256=version.get("policySha256"),
         policy_revision=version.get("revision"),
         **details,
@@ -628,6 +664,8 @@ def episode(g, i, device, p, tag):
             report[name] = selector[name]
     if native is not None:
         report["native_core"] = native.summary()
+    if isolated is not None:
+        report["prelaunch_rejected"] = isolated.explorer.rejected
     if isolated_state:
         report["native_core"] = isolated_state["native"]
         report["source_hits"] = isolated_state["source_hits"]

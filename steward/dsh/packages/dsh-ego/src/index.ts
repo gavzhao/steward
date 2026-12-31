@@ -36,6 +36,10 @@ export interface JsonObject {
 
 /** Skills the Ego Runtime can predict and run. */
 export type EgoSkill = 'complete_assembly' | 'regrasp_upright' | 'assemble_onto' | 'fasten_onto' | 'seat_screw' | 'drive_screw' | 'flip_assembly' | 'insert_screw_into_hole' | 'navigate' | 'pick' | 'place' | 'pour' | 'wipe' | 'open' | 'close'
+  | 'move_arms' | 'press' | 'turn_on' | 'turn_off' | 'look_around'
+
+/** Closed set of HTTP actions for a single, internally planned command. */
+export type AtomicMotion = 'move-tcp-delta' | 'gripper' | 'base-delta'
 
 /** The top face of an Ego-State object as the robot camera that sees most of it shows it now. */
 export interface InspectResult {
@@ -226,6 +230,7 @@ export interface PredictionReceipt {
   now?: number
   /** True when the robot clock has passed `expiresAt`. */
   expired?: boolean
+  plugin?: JsonObject
   plan: JsonObject
   /** Entities that made an infeasible prediction fail; movable ones come with parking spots. */
   blockers?: ReceiptBlocker[]
@@ -284,6 +289,22 @@ export abstract class EgoService extends Service {
    */
   async assemblyProfile(): Promise<'off' | 'toy'> {
     return process.env.STEWARD_ASSEMBLY_PROFILE === 'toy' ? 'toy' : 'off'
+  }
+
+  /** @returns Universal capabilities after profile discovery, or undefined for other runtimes. */
+  universalCapabilities(): { explicitWaypoints: boolean } | undefined {
+    return undefined
+  }
+
+  /**
+   * Submit one action with the runtime client's control owner.
+   * @param _action - admitted motion endpoint.
+   * @param _request - validated motion parameters.
+   * @param _signal - caller cancellation.
+   * @returns the resulting skill job.
+   */
+  atomicMotion(_action: AtomicMotion, _request: JsonObject, _signal?: AbortSignal): Promise<SkillJob> {
+    throw new EgoError('This runtime does not support atomic motions')
   }
 
   /**
@@ -362,11 +383,11 @@ export abstract class EgoService extends Service {
   /**
    * What the robot cameras detect right now.
    * @param signal - caller cancellation.
-   * @param camera - optional advertised Doro snapshot camera for inline JPEG evidence.
-   * @param refresh - capture a new synchronized exposure on a body advertising refreshCamera. Requires a named camera.
-   * @returns visible categories and ranges, or a selected camera image with its detections and sample time.
+   * @param camera - optional camera name or ordered list of distinct advertised cameras for inline JPEG evidence.
+   * @param refresh - capture a new synchronized exposure on a body advertising refreshCamera. Requires at least one camera.
+   * @returns visible categories and ranges, a single camera sample, or ordered views with detections and sample times.
    */
-  abstract observe(signal?: AbortSignal, camera?: string, refresh?: boolean): Promise<JsonObject>
+  abstract observe(signal?: AbortSignal, camera?: string | string[], refresh?: boolean): Promise<JsonObject>
 
   /**
    * Fresh Read: optionally force a fresh look at one entity, then report that belief with its

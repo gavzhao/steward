@@ -2,13 +2,10 @@
 
 [English](README.md) | 中文
 
-本包提供可选的昇腾渲染与感知后端。分配昇腾卡后，评测入口在支持的端口默认选择 T4。仅导入 `steward_npu` 不会开启渲染。早期 toy 装配测试见 validation 目录。模型权重需单独准备。
+本包提供可选的昇腾渲染与感知后端。分配昇腾卡后，评测入口在八套 MuJoCo 端口默认选择 T5，在 RoboTwin 和内置 World 默认选择 T4。仅导入 `steward_npu` 不会开启渲染。早期 toy 装配测试见 validation 目录。模型权重需单独准备。
 
 ## 组成
 
-- `renderer/kernels.py`：盒子/圆柱求交、分块候选剔除、RGB 着色、深度、物体编号、立方体纹理采样。
-- `renderer/dynamic_renderer.py`：MuJoCo 适配与工作进程管理。
-- `renderer/render_worker.py`：在独立 Python 进程里执行 NPU 张量计算。
 - `perception/sam3_api_srv.py`：可配置的 SAM 3 文本提示分割服务，支持 CUDA 或 NPU。
 - `perception/graph_accel.py`、`decoder_meta.py`：可选的 NPU 图回放和主机侧元数据缓存，用开关显式启用。
 
@@ -30,24 +27,6 @@ python -m pip install --no-deps -e /path/to/this/directory
 
 模拟进程与 NPU 工作进程可以使用不同 Python 环境，两边均需安装本包或配置 `PYTHONPATH`。
 模拟端需要原 Steward 和 MuJoCo；工作进程需要 NumPy、torch、torch_npu。
-
-## 启用渲染
-
-```sh
-export STEWARD_ASSEMBLY_PROFILE=toy
-export NPU_DEVICE=0
-# Optional when the simulation and NPU environments are different:
-export STEWARD_NPU_PYTHON=/path/to/npu/environment/bin/python
-python -m steward_npu --help
-# Replace --help with the same arguments used with python -m steward.cli.
-```
-
-把 `--help` 换成原来传给 `python -m steward.cli` 的参数即可。入口默认开启已测量的
-A800 深度采样对齐（`STEWARD_NPU_MATCH_A800_DEPTH=1`）；仅支持 0/4 采样模式。
-显卡编号是物理卡号，工作进程内部映射为逻辑 0 号。
-可调参数：`STEWARD_NPU_RENDER_TILE=512`、`STEWARD_NPU_RENDER_THREADS=4`、
-`STEWARD_NPU_RENDER_MEMORY_FRACTION=0.25`。显存比例是分配器上限，不是实测占用，
-也不代表预留了整张卡。每个实验进程启动一个渲染工作进程，同进程相机共用。
 
 ## 启动分割服务
 
@@ -93,7 +72,7 @@ NPU 在头部大图上比 CPU 快，小图更慢；三种画面均比 A800 慢�
 
 ## T4 版本选择与评测
 
-分配昇腾卡后，支持的评测与自进化入口默认优先使用 T4。MuJoCo 默认 Gouraud 着色与 GL8 覆盖规则。视口量化使三角形额外覆盖像素时，Gouraud 着色会归一化插值权重，避免纹理采样越过边缘。使用前需重新构建包括 `SapienBatchPbrShade` 在内的算子。`STEWARD_MUJOCO_COVERAGE=legacy` 可恢复旧投影。详见[版本与 PR 对照、回退规则、逐场景数据和测量方式](validation/T4-GL8.md)。
+分配昇腾卡后，八套 MuJoCo 基准的评测与自进化入口默认优先使用 T5。MuJoCo 默认 Gouraud 着色与 GL8 覆盖规则。视口量化使三角形额外覆盖像素时，Gouraud 着色会归一化插值权重，避免纹理采样越过边缘。使用前需重新构建包括 `SapienBatchPbrShade` 在内的算子。`STEWARD_MUJOCO_COVERAGE=legacy` 可恢复旧投影。详见[版本与 PR 对照、回退规则、逐场景数据和测量方式](validation/T4-GL8.md)。
 
 ## T2 贴图白模渲染（`npu_tex`）
 

@@ -132,6 +132,35 @@ def read_items(assets, layout):
     return items
 
 
+def sorting_order(path):
+    """Read only the two literal label lists. Never execute the support arm pickle."""
+    import pickletools
+
+    labels = {}
+    ops = ((op.name, arg) for op, arg, _ in pickletools.genops(path.read_bytes())
+           if op.name not in {"FRAME", "MEMOIZE", "BINPUT", "LONG_BINPUT"})
+    for opcode, key in ops:
+        if opcode not in {"SHORT_BINUNICODE", "BINUNICODE"} or key not in {"target_label", "aim_label"}:
+            continue
+        if key in labels or next(ops, None) != ("EMPTY_LIST", None) or next(ops, None) != ("MARK", None):
+            raise ValueError(f"Expected a single literal {key} list in {path}")
+        values = []
+        for tag, value in ops:
+            if tag == "APPENDS":
+                break
+            if tag not in {"SHORT_BINUNICODE", "BINUNICODE"} or len(values) >= 5:
+                raise ValueError(f"Unsupported {key} item in {path}")
+            values.append(value)
+        labels[key] = values
+    orders = []
+    for key, prefix in (("target_label", "t"), ("aim_label", "aim")):
+        values = labels.get(key, [])
+        if sorted(values) != [prefix+str(i) for i in range(5)]:
+            raise ValueError(f"Expected all five {key} labels in {path}")
+        orders.append([int(value[-1]) for value in values])
+    return orders
+
+
 def describe(task, items):
     limit, instruction = TASKS[task]
     if task == "general_pickup":
@@ -162,3 +191,17 @@ def describe(task, items):
 if __name__ == "__main__":
     for name in CONFIGS:
         print(f"{name:42} {TASKS[name.removesuffix('_random')][0]:4} steps")
+
+
+PALETTE = {
+    1: ("blue", ".12 .24 .92 1"), 2: ("green", ".08 .68 .16 1"),
+    3: ("red", ".88 .09 .08 1"), 7: ("yellow", ".99 .90 .08 1"),
+    8: ("orange", "1 .42 .03 1"), 9: ("cyan", ".06 .90 .96 1"),
+}
+
+
+def language_stack(colors):
+    """Return the action budget and bottom-to-top order for the labeled cubes."""
+    instruction = ("Stack the blocks from bottom to top in this order, " + ", ".join(colors)
+                   + ". Release the stack and return both arms to their initial poses.")
+    return TASKS["stack_blocks_by_language"][0], instruction

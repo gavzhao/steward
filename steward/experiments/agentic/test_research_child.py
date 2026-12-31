@@ -31,8 +31,7 @@ class TestChild(unittest.TestCase):
                 os.environ,
                 RSI_REV=str(self.revision),
                 STEWARD_SOURCE=str(ROOT),
-                STEWARD_EGO_ENGINE="universal_lite",
-                STEWARD_LITE_LEGACY_SKILLS="0",
+                STEWARD_EGO_ENGINE="universal",
                 STEWARD_POINT_SAM_PORT="36998",
             )
         )
@@ -54,8 +53,8 @@ class TestChild(unittest.TestCase):
         self.revision_files()
         rt = SimpleNamespace(
             out_dir=self.root,
-            legacy_skills=False,
-            control=lambda: dict(engine="universal_lite", pointSegmentation=True),
+            control=lambda: dict(engine="universal", pointSegmentation=True,
+                                 explicitWaypoints=True, runtimePlugins=True, perceptionPython=True),
             cells=SimpleNamespace(run=lambda req: req),
             hooks=SimpleNamespace(manage=lambda req: req),
         )
@@ -70,6 +69,14 @@ class TestChild(unittest.TestCase):
         self.assertEqual([r["references"] for r in refs], [["measure"], ["gate"]])
         self.assertEqual(native.plan(False, False, True, 1), 7)
         self.assertEqual(native.summary()["plan"], dict(calls=1, changed=1))
+
+    def test_universal_capabilities_are_required_for_research(self):
+        self.revision_files()
+        control = dict(engine="universal", pointSegmentation=True, explicitWaypoints=True,
+                       runtimePlugins=True, perceptionPython=True)
+        for key in ("runtimePlugins", "perceptionPython", "explicitWaypoints"):
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, "Expected Universal"):
+                child._bind(SimpleNamespace(control=lambda: dict(control, **{key: False})))
 
     def test_real_segmenter_local_config_only(self):
         os.environ.pop("STEWARD_SAM_LOCAL_URL", None)
@@ -102,11 +109,14 @@ class TestChild(unittest.TestCase):
 
         def stop(s):
             observed.append(json.loads(self.state.read_bytes()))
+            broker.return_value.assert_not_called()
             (self.root / "stop").touch()
 
         with patch.object(child, "time", SimpleNamespace(sleep=stop)):
             self.assertEqual(child.main(self.trace), 0, self.state.read_text())
         broker.assert_called_once_with(str(self.root / "cells"))
+        broker.return_value.assert_called_once_with()
+        self.assertEqual(json.loads((self.root / "shutdown-phase.json").read_bytes()), {"phase":"published"})
         rt.start.assert_called_once()
         api.stop.assert_called_once()
         self.assertEqual({args[0][2] for args in proxy.call_args_list}, {"robot", "sam", "point", "ego"})

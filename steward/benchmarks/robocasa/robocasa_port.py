@@ -39,7 +39,7 @@ Environment (defaults in brackets):
   STEWARD_PROFILE_DIR [auto]              directory holding <id>.yaml; auto = the first
                                           ``steward/embodiments/generated`` or ``embodiments/generated``
                                           found walking up from this file
-  STEWARD_BENCH_RENDERER [auto]           auto | native | cpu | t2 | t3 | t4 | npu_tex | tex_lit | torch_render | module:factory
+  STEWARD_BENCH_RENDERER [auto]           auto | native | cpu | t2 | t3 | t4 | t5 | npu_tex | tex_lit | torch_render | module:factory
   STEWARD_EVAL_FD [unset]                 file descriptor of the evaluator pipe; unset = <out>/eval.json
   --replay DIR                            rebuild a recorded episode from DIR/{ep_meta.json,model.xml,state0.npy}, as
                                           RoboCasa's playback_dataset.reset_to does
@@ -160,8 +160,9 @@ IDLE_HORIZON_FACTOR = 10
 ARM_AT_TARGET_M, ARM_AT_TARGET_RAD = 0.003, 0.02  # pose error under which the arm counts as standing at its target
 BASE_AT_TARGET_M, BASE_AT_TARGET_RAD = 0.005, 0.01
 # Image size of the official cameras. create_env takes it as an argument (default 128); it is the evaluated policy's
-# choice, not part of the task. Unset = create_env's default.
-CAMERA_SIZE = int(os.environ.get("RC_CAMERA_SIZE", "0"))
+# choice, not part of the task. 0 = create_env's default.
+CAMERA_SIZE = rf.camera_size("RC_CAMERA_SIZE")
+OFFICIAL_SIZE = (128, 128)
 # `holding`, from the official finger joint positions only: commanded closed, the fingers have stopped, and they
 # stopped with a gap left between them (they meet at 0 on nothing).
 GRIP_SETTLE_STEPS = 20  # control steps a gripper command may take before it returns (1 s at 20 Hz), all counted
@@ -233,7 +234,13 @@ class NpuTexCameras:
 
 
 def load_renderer(port):
-    return rf.load_mujoco_renderer(port, hide_groups=(0,), hide_sites=False)
+    cameras = rf.load_mujoco_renderer(port, hide_groups=(0,), hide_sites=False)
+    if os.environ.get("RC_T4_RGB") == "msaa4" and rf.renderer_choice() == "t4":
+        backend = cameras.backend if isinstance(cameras, rf.RecoveringCameras) else cameras
+        if isinstance(backend, rf.SidecarCameras):
+            cameras.close()
+            raise ValueError("RC_T4_RGB=msaa4 requires the in-process T4 renderer")
+    return cameras
 
 
 def make_env(task: str, split: str, seed: int, robot_key: str = "panda_omron"):
@@ -243,7 +250,7 @@ def make_env(task: str, split: str, seed: int, robot_key: str = "panda_omron"):
     import robosuite
     from robocasa.utils.env_utils import create_env
 
-    size = {"camera_widths": CAMERA_SIZE, "camera_heights": CAMERA_SIZE} if CAMERA_SIZE else {}
+    size = {"camera_widths": CAMERA_SIZE[0], "camera_heights": CAMERA_SIZE[1]} if CAMERA_SIZE else {}
     extra = {}
     if robot_key == "gr1":
         env_cams = [c.strip() for c in os.environ.get("RC_CAMERAS", "").split(",") if c.strip()]
@@ -367,6 +374,21 @@ class EvalSink:
             self.f = None
 
 
+def _skybox_depth(metres, missing, intrinsics, pose, far, slices):
+    """Intersect camera rays with MuJoCo's closed regular sky cylinder in world axes."""
+    row, col = np.nonzero(missing)
+    fx, fy, cx, cy = intrinsics
+    rays = np.stack(((col + .5 - cx) / fx, (row + .5 - cy) / fy, np.ones(len(row))))
+    x, y, z = pose[:3, :3] @ rays
+    half = np.pi / slices
+    # Within a polygon sector the side plane is perpendicular to its mid-angle.
+    angle = np.arctan2(y, x) % (2 * half) - half
+    wall = np.hypot(x, y) * np.cos(angle) / np.cos(half)
+    result = metres.copy()
+    result[row, col] = (.70 * far) / np.maximum(np.abs(z), wall)
+    return result
+
+
 class RoboCasaPort:
     """Translator between Steward's robot port and one official RoboCasa episode (official controller, cameras)."""
 
@@ -394,6 +416,10 @@ class RoboCasaPort:
             self.obs = _reset_gr1_env(self.env)
         else:
             self.obs = self.env.reset()
+        if self.obs is None:
+            # Some tasks finish arranging fixtures after reset and omit its return value.
+            self.env.sim.forward()
+            self.obs = self.env._get_observations(force_update=True)
         self.sim = self.env.sim
         self.m, self.d = self.env.sim.model._model, self.env.sim.data._data
         m = self.m
@@ -411,6 +437,7 @@ class RoboCasaPort:
         self.cameras = {c: (int(w), int(h)) for c, w, h in
                         zip(self.env.camera_names, self.env.camera_widths, self.env.camera_heights)}
         self.renderer = load_renderer(self)
+        self.deferred = rf.DeferredCameras(self.env, list(self.cameras), self.obs) if self.renderer is None else None
         rob = self.env.robots[0]
         self.cc = rob.composite_controller
         self.arm_sides = ("right", "left") if self.is_gr1 else ("right",)
@@ -866,8 +893,59 @@ class RoboCasaPort:
         self.telemetry_frames += 1
 
     # ---- imaging: the official observation ---------------------------------------------------------------------
+    def configure_t4_camera(self, renderer):
+        """Read depth from the opaque pass and select the reference raster sample."""
+        rgb = os.environ.get("RC_T4_RGB", "legacy")
+        if rgb not in {"legacy", "material", "quality", "msaa4"}:
+            raise ValueError("RC_T4_RGB must be legacy, material, quality or msaa4")
+        renderer.resolve_shininess = rgb != "legacy" and bool(np.any(self.m.mat_shininess < 0))
+        renderer.msaa4 = rgb == "msaa4"
+        renderer.supersample_rgb = rgb in {"quality", "msaa4"}
+        if renderer.supersample_rgb and os.environ.get("STEWARD_T4_RGB_SSAA", "1") != "1":
+            raise ValueError("RC_T4_RGB=quality or msaa4 already supersamples the color pass")
+        mode = os.environ.get("RC_T4_DEPTH_SAMPLE", "auto" if renderer.supersample_rgb else "legacy")
+        if renderer.supersample_rgb and mode == "legacy":
+            raise ValueError("RC_T4_RGB=quality or msaa4 needs independent RGB-pass depth")
+        if mode not in {"auto", "legacy", "center", "mesa4"}:
+            raise ValueError("RC_T4_DEPTH_SAMPLE must be auto, legacy, center or mesa4")
+        if mode == "legacy":
+            renderer.rgb_depth_sample = None
+            return
+        from steward_npu.renderer_tex.mujoco_gl import shading_mode
+
+        if shading_mode() != "gouraud":
+            raise ValueError("RC_T4_DEPTH_SAMPLE requires T4 Gouraud")
+        if mode == "auto":
+            mesa = os.environ.get("MUJOCO_GL", "").lower() == "osmesa"
+            mode = "mesa4" if mesa and self.m.vis.quality.offsamples == 4 else "center"
+        renderer.rgb_depth_sample = (.375, .875) if mode == "mesa4" else (.5, .5)
+
+    def adapt_t4_depth(self, renderer, metres):
+        """Intersect only missed depth rays with the sky cylinder."""
+        if not np.any(self.m.tex_type == mujoco.mjtTexture.mjTEXTURE_SKYBOX):
+            return metres
+        if getattr(renderer, "rgb_depth_sample", None) is not None:
+            missing = renderer.rgb_depth_misses()
+        else:
+            renderer.enable_segmentation_rendering()
+            try:
+                missing = renderer.render()[..., 1] == -1
+            finally:
+                renderer.disable_segmentation_rendering()
+        if not missing.any():
+            return metres
+        from steward_npu.renderer_tex.scene_export import camera_from_scene
+
+        h, w = metres.shape
+        intrinsics, pose, _, far = camera_from_scene(renderer.scene, w, h)
+        sample = getattr(renderer, "rgb_depth_sample", None)
+        if sample is not None:
+            fx, fy, cx, cy = intrinsics
+            intrinsics = fx, fy, cx + .5 - sample[0], cy + .5 - sample[1]
+        return _skybox_depth(metres, missing, intrinsics, pose, far, self.m.vis.quality.numslices)
+
     def image(self, cam: str):
-        """(rgb uint8 HxWx3 top row first, depth metres HxW) of an official camera at its official size."""
+        """(rgb uint8 HxWx3 top row first, depth metres HxW) of an official camera at its configured size."""
         if cam not in self.cameras:
             raise KeyError(f"no camera {cam!r}; official cameras: {list(self.cameras)}")
         if self.renderer is not None:
@@ -877,8 +955,8 @@ class RoboCasaPort:
         from robosuite.utils.camera_utils import get_real_depth_map
 
         flip = macros.IMAGE_CONVENTION == "opengl"  # robosuite's default convention stores the bottom row first
-        rgb = self.obs[f"{cam}_image"]
-        depth = get_real_depth_map(self.env.sim, self.obs[f"{cam}_depth"])[..., 0]
+        rgb, raw = self.deferred.read(cam)
+        depth = get_real_depth_map(self.env.sim, raw)[..., 0]
         if flip:
             rgb, depth = rgb[::-1], depth[::-1]
         return np.ascontiguousarray(rgb), np.asarray(depth, dtype=np.float64)
@@ -1349,6 +1427,7 @@ class RoboCasaPort:
             "horizon_steps": self.horizon_steps, "control_freq": self.env.control_freq, "steps": self.steps,
             "sim_steps": self.sim_steps, "step_count": STEP_COUNT,
             "camera_size": [list(v) for v in self.cameras.values()][0],
+            "official_camera_size": set(self.cameras.values()) == {OFFICIAL_SIZE},
             "sim_t": round(float(self.d.time), 3), "success_now": self.success_now,
             "success": self.success_step is not None, "success_step": self.success_step,
             "n_frames": self.n_frames, "telemetry_frames": self.telemetry_frames, "body": self.body,
@@ -1434,7 +1513,7 @@ def serve(backend, host: str, port: int, banner: str = "") -> None:
             self._handle("POST")
 
     server = HTTPServer((host, port), Handler)  # single thread: the GL context belongs to this thread
-    print(f"robot port up on {host}:{port} {banner}", flush=True)
+    print(f"robot port up on {host}:{server.server_port} {banner}", flush=True)
     server.serve_forever()
 
 

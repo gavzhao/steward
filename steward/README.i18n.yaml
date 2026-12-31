@@ -3,23 +3,23 @@
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write steward/README.md
 /steward:
-  en: eecd3c14c5f6b288
+  en: 9745a3ba6f753c93
   zh: 8ca856e5c88d27c3
 /steward/quick-start:
-  en: 7747a9b5aa90564a
-  zh: 92ad8f8d387c509a
+  en: 8bbec3ac479929db
+  zh: 05c70fc04670e488
 /steward/world-cameras-and-appearance:
   en: 676ed9f4822e8082
   zh: 9e224085f74ba214
-/steward/doro-controller:
-  en: 7ec23810dd071f44
-  zh: 8be338e59b555c95
-/steward/doro-controller/doro-rsi:
-  en: 08038e1548f033c1
-  zh: bcfa67326f3f6ace
+/steward/rsi-controller:
+  en: 612f542c815e69d3
+  zh: 6536bcfa0b88ca01
+/steward/rsi-controller/policy-iteration:
+  en: 41f030404333222e
+  zh: 26715a55d4c0d0eb
 /steward/external-benchmark-scenarios:
-  en: bc3c729be18c3eeb
-  zh: 8f1397d3e6619a6d
+  en: 911f583bef4e5ab8
+  zh: 336781f9ef8a6d6f
 /steward/merom-house:
   en: 6c3e1d4ff7d0a0b4
   zh: 722ab7674bb3ab48
@@ -33,14 +33,14 @@
   en: 728ee1da1531265c
   zh: 7d7893c56e70db8d
 /steward/run-with-deepseek-harness:
-  en: de7e0bfb58f3613a
-  zh: d25d41c334525b6c
+  en: 2832bbb9e1f4869d
+  zh: 45e6155ebd4516c5
 /steward/compare-git-revisions:
   en: 15cb1df5890c470a
   zh: 15f51949eb6fa5f4
 /steward/ci-test-suites:
-  en: 8194d04de4c2aa37
-  zh: 685c994bfcf6e312
+  en: f7ca596e02101df8
+  zh: 267e67fe789c1682
 /steward/windows:
   en: f30ac9d33f3b8015
   zh: b305b19d496f5136
